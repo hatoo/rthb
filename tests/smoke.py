@@ -23,6 +23,20 @@ class Handler(socketserver.StreamRequestHandler):
         if path in (b"/reuse", b"/disable", b"/close", b"/short", b"/bad"):
             self.persist(path, headers)
             return
+        if path == b"/lines":
+            # Place LF in every lane of the second 32-byte block.
+            lines = b"".join(b"X: " + b"x" * (28 + i) + b"\r\n" for i in range(32))
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + lines + b"X-Long: " + b"x" * 8192 +
+                             b"\r\nCoNtEnT-LeNgTh: 2\r\nConnection: Keep-Alive\r\n\r\nOK")
+            assert self.rfile.readline().startswith(b"GET /lines ")
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            return
+        if path == b"/bare-lf":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX: " + b"x" * 29 +
+                             b"\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            return
         if path == b"/large":
             # Cross the per-turn byte budget and reuse the connection at EOF of the body.
             size = 512 * 1024 + 17
@@ -152,6 +166,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     server.requests = server.active = server.peak = 0
     check("/mixed", 30, 4, 1, "requests=30 2xx=10 other=10 io_errors=10", options=("-t", "3"))
     assert server.peak == 4 and server.requests == 30
+    check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
+    check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     # Seven initial requests, then 3 workers reserving up to 64 at a time.

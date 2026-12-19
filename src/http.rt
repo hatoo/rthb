@@ -1,3 +1,5 @@
+mod scan;
+
 // Only retain the current line. Consume response bodies directly from the read buffer.
 #[derive(Clone, Copy)]
 enum Phase {
@@ -39,6 +41,7 @@ fn trim(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+#[inline]
 fn number(bytes: &[u8], radix: usize) -> Option<usize> {
     if bytes.is_empty() {
         return None;
@@ -57,6 +60,19 @@ fn number(bytes: &[u8], radix: usize) -> Option<usize> {
         value = value.checked_mul(radix)?.checked_add(digit as usize)?;
     }
     Some(value)
+}
+
+// Never load across the end of the received slice. The mask's least
+// significant set bit identifies the first newline, even across CR/LF splits.
+#[inline]
+fn line_end(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.len() - pos >= 32 {
+        let mask = scan::newlines(&bytes[pos..]);
+        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
+        pos += 32;
+    }
+    while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
+    pos
 }
 
 impl Response {
@@ -79,21 +95,27 @@ impl Response {
         !self.close && (self.http11 || self.keep)
     }
 
+    #[inline]
     fn header(&mut self, line: &[u8]) -> Option<()> {
         let colon = line.iter().position(|&b| b == b':')?;
         let name = &line[..colon];
         if name.is_empty() || trim(name).len() != name.len() {
             return None;
         }
-        let value = trim(&line[colon + 1..]);
-        if name.eq_ignore_ascii_case(b"content-length") {
+        if name == b"Content-Length" || name.eq_ignore_ascii_case(b"content-length") {
+            let value = trim(&line[colon + 1..]);
             let length = number(value, 10)?;
             if self.has_length && self.remaining != length {
                 return None;
             }
             self.has_length = true;
             self.remaining = length;
-        } else if name.eq_ignore_ascii_case(b"connection") {
+        } else if name == b"Connection" || name.eq_ignore_ascii_case(b"connection") {
+            let value = trim(&line[colon + 1..]);
+            if value == b"keep-alive" {
+                self.keep = true;
+                return Some(());
+            }
             for token in value.split(|&b| b == b',') {
                 if trim(token).eq_ignore_ascii_case(b"close") {
                     self.close = true;
@@ -103,6 +125,7 @@ impl Response {
                 }
             }
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            let value = trim(&line[colon + 1..]);
             self.transfer = true;
             for token in value.split(|&b| b == b',') {
                 if self.chunked || trim(token).is_empty() {
@@ -114,6 +137,7 @@ impl Response {
         Some(())
     }
 
+    #[inline]
     fn next_line(&mut self, line: &[u8]) -> Option<()> {
         match self.phase {
             Phase::Status => {
@@ -197,9 +221,7 @@ impl Response {
                 _ => {
                     // Borrow complete lines, buffering only across read boundaries.
                     let start = pos;
-                    while pos < bytes.len() && bytes[pos] != b'\n' {
-                        pos += 1;
-                    }
+                    pos = line_end(bytes, pos);
                     let part = &bytes[start..pos];
                     if self.line.len() + part.len() > 65536 {
                         return None;

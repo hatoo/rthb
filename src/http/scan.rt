@@ -1,0 +1,17 @@
+#![dialect(Rattle)]
+
+use core::simd::prelude::*;
+
+ghost { from native.Bits use test_bit };
+ghost { from native.List use get_or };
+ghost { from native.Bool use eqb };
+
+#[inline]
+#[total]
+pub(super) fn newlines(bytes: &[u8]) -> u64
+    requires { 32 ≤ length bytes.now }
+    ensures lanes { (i : ℕ) → i < 32 → test_bit result i ≡ eqb (get_or bytes.now i 0) 10 }
+{
+    let chunk = u8x32::from_slice(bytes);
+    chunk.simd_eq(u8x32::splat(b'\n')).to_bitmask()
+}
