@@ -1,288 +1,263 @@
 # rthb
 
-Rattle で書いた HTTP/1.1、HTTP/2、HTTP/3 の GET ベンチマーカー。HTTP/1.1 と HTTP/2 は平文と TLS、HTTP/3 は QUIC v1 と TLS 1.3 に対応しています。x86_64 Linux 向けです。
+rthb is an HTTP GET benchmarking tool written in Rattle for x86_64 Linux.
+It supports HTTP/1.1 and HTTP/2 over cleartext or TLS, and HTTP/3 over QUIC v1 with TLS 1.3.
 
-## ビルドと実行
+## Build and run
 
-`MODULE.bazel` で指定した `/home/hatoo/rattle/rattle` のビルド済みコンパイラと標準ライブラリを使います。
-Bazel 9.3.1 または Bazelisk、C コンパイラ、Make、Perl が必要です。初回は依存関係の取得と標準ライブラリの検証に時間がかかります。
-[openssl.bzl](openssl.bzl) は SHA-256 を固定した OpenSSL 3.5.10 のソースを取得し、`no-quic` でビルドして静的リンクします。
-システムの OpenSSL は変更しません。標準の証明書ディレクトリは `/etc/ssl` です。
+The build uses the prebuilt Rattle compiler and standard library in `/home/hatoo/rattle/rattle`, as configured in `MODULE.bazel`.
+You need Bazel 9.3.1 or Bazelisk, a C compiler, Make, and Perl.
+The first build takes time to fetch dependencies and verify the standard library.
+
+[openssl.bzl](openssl.bzl) downloads the OpenSSL 3.5.10 source, checks it against a pinned SHA-256 digest, builds it with `no-quic`, and links it statically.
+The system OpenSSL installation stays unchanged. The default certificate directory is `/etc/ssl`.
 
 ```sh
 bazel build //:rthb
 ./bazel-bin/rthb 127.0.0.1:8000 / 100 8
 ```
 
-この環境で初回のキャッシュが残っている間は、次のコマンドで再利用できます。
+If the original build cache is still available in this environment, you can reuse it with the following command.
 
 ```sh
 ./.tools/bazel --output_user_root=/tmp/rthb-cache build //:rthb
 ```
 
-ローカルで試すには別端末で Python 3.11 以降の `python3 -m http.server 8000 --bind 127.0.0.1 --protocol HTTP/1.1` を起動してください。
+To try the example locally, run `python3 -m http.server 8000 --bind 127.0.0.1 --protocol HTTP/1.1` in another terminal using Python 3.11 or later.
 
-## 計測方法
+## Running a benchmark
 
 `rthb [-t THREADS] [--tls] [--http2 | --h2c | --http3] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]`
 
-上の例では合計 100 件を最大 8 接続で送ります。件数と同時接続数には正の整数を指定します。
-IPv6 は `[::1]:8000` のように指定します。パスにはクエリを含められます。
+The example above sends 100 requests in total over up to 8 concurrent connections.
+Use positive integers for the request count and concurrency. Enclose IPv6 addresses in brackets, as in `[::1]:8000`.
+The path can include a query string.
 
 ### HTTPS
 
-`--tls` で TLS 1.2 以上を使います。既定は HTTP/1.1 です。
-`--tls --http2` では ALPN で `h2` が選ばれた場合だけ HTTP/2 のリクエストを送ります。
-`--h2c` は平文専用です。
+Use `--tls` for TLS 1.2 or later. The default protocol is HTTP/1.1.
+With `--tls --http2`, rthb sends HTTP/2 requests only if the server selects `h2` via ALPN.
+`--h2c` requires a cleartext connection.
 
 ```sh
-# HTTP/1.1 でローカルのテスト用 CA を指定
+# HTTP/1.1 with a local test CA
 ./bazel-bin/rthb --tls --cacert ca.pem --server-name localhost 127.0.0.1:8443 / 1000 8
 
-# HTTP/2 で 10 秒間、100 接続、各 100 ストリーム
+# HTTP/2 for 10 seconds with 100 connections and 100 streams each
 ./bazel-bin/rthb --tls --http2 --cacert ca.pem --server-name localhost -t 4 -p 100 -d 10s 127.0.0.1:8443 / 100
 ```
 
-- 接続先には引き続き IP とポートを指定します。既定では IP アドレスで証明書を検証します。
-- `--server-name NAME` で DNS 名を指定すると、その名前を証明書の照合と SNI に使い、`Host` または `:authority` にポート付きで送ります。DNS 検索は行いません。
-- 既定では OpenSSL の標準の信頼ストアを使います。`--cacert FILE` を指定すると、その PEM ファイルを信頼ストアとして使います。
-- `--tls-resume` で再接続時に TLS セッションの再開を試みます。既定では毎回フルハンドシェイクを行います。
-- TLS ハンドシェイクは計測に含まれます。証明書の検証や ALPN の失敗は `io_errors` に計上します。
-- nginx で多数のストリームを計測する場合は、接続あたりの `keepalive_requests` を十分に大きくしてください。上限到達時の `GOAWAY` で未処理となったストリームもエラーに含まれます。
+- Specify the destination by IP address and port. By default, rthb verifies the certificate against the IP address.
+- Use `--server-name NAME` to supply a DNS name for certificate verification and SNI. rthb includes the name and port in `Host` or `:authority` and performs no DNS lookup.
+- rthb uses OpenSSL’s default trust store. Use `--cacert FILE` to use a PEM file as the trust store instead.
+- `--tls-resume` attempts to resume a TLS session on reconnection. By default, each connection performs a full handshake.
+- The benchmark includes TLS handshake time. Certificate verification and ALPN failures count as `io_errors`.
+- When benchmarking nginx with many streams, set `keepalive_requests` high enough for the expected requests per connection. If nginx reaches the limit and sends `GOAWAY`, unprocessed streams count as errors.
 
-TCP 接続を毎回作り直す場合でも、次の例では同じワーカーが取得した TLS セッションを再利用できます。
+In this example, each request opens a new TCP connection, but a worker can reuse TLS sessions from its previous connections.
 
 ```sh
 ./bazel-bin/rthb --tls --tls-resume --disable-keep-alive --cacert ca.pem --server-name localhost -t 4 127.0.0.1:8443 / 5000 100
 ```
 
-`--tls-resume` を指定すると、成功したフルハンドシェイク数を `tls_full`、再開できた接続数を `tls_resumed` に表示します。
-各ワーカーは同じ実行内で最大 64 件のセッションを保持します。サーバーが再開を受け入れなければ通常のハンドシェイクを行います。
-既存の TCP 接続を使い続ける Keep-Alive とは独立した設定です。0-RTT は使いません。
+With `--tls-resume`, rthb reports successful full handshakes as `tls_full` and resumed connections as `tls_resumed`.
+Each worker caches up to 64 sessions for the duration of the run. If the server declines resumption, rthb performs a full handshake.
+Session resumption works independently of Keep-Alive, which reuses an existing TCP connection. rthb does not use 0-RTT.
 
-[TCP 用 TLS](tls.c) の 6 関数と [QUIC 用の暗号・TLS 処理](quic_tls.c) の 7 関数の契約を証明の前提にしています。
-前提の一覧はビルド後の `bazel-bin/rthb.verdict.axioms` で確認できます。C コード、OpenSSL、リンク後の実行ファイル全体は証明対象外です。
+The proofs assume the contracts of six functions for [TLS over TCP](tls.c) and seven functions for [QUIC cryptography and TLS](quic_tls.c).
+After building, see `bazel-bin/rthb.verdict.axioms` for the list of assumptions. The proofs exclude the C code, OpenSSL, and the linked executable as a whole.
 
 ### HTTP/3
 
-`--http3` は UDP で QUIC v1 に直接接続します。接続先には HTTP/3 を提供する UDP ポートを指定してください。
-TLS 1.3 と ALPN `h3` を使用し、証明書を検証します。`--tls` は省略できます。`--server-name` と `--cacert` は HTTPS と共通です。
+`--http3` connects directly to the server’s HTTP/3 UDP port using QUIC v1.
+It uses TLS 1.3, negotiates `h3` via ALPN, and verifies the server certificate.
+`--tls` is implicit. The `--server-name` and `--cacert` options work as they do for HTTPS.
 
 ```sh
-# 合計 1 万件を 8 接続で送信し、各接続で同時に最大 16 ストリームを使う
+# Send 10,000 requests over 8 connections with up to 16 concurrent streams each
 ./bazel-bin/rthb --http3 --cacert ca.pem --server-name localhost -p 16 127.0.0.1:8443 / 10000 8
 
-# 4 スレッド、100 接続、各 100 ストリーム、10 秒間
+# 4 threads, 100 connections, 100 streams per connection, 10 seconds
 ./bazel-bin/rthb --http3 --cacert ca.pem --server-name localhost -t 4 -p 100 -d 10s 127.0.0.1:8443 / 100
 ```
 
-- `-p` の既定は 1 です。相手が通知したストリーム数の上限も適用します。`--disable-keep-alive` では 1 接続につき 1 件だけ送信し、`-p` は 1 のみ指定できます。
-- 各接続は UDP ソケットを 1 個使用します。nginx の `worker_connections` は同時ストリーム分も見込んで設定してください。
-- [QUIC](src/quic.rt) の送受信、[パケット番号と ACK](src/quic/packet.rt)、[ストリーム再構成](src/quic/wire.rt)、[HTTP/3 と QPACK](src/quic/http3.rt) は Rattle で実装しています。TLS ハンドシェイクには [OpenSSL の外部レコード用コールバック](https://docs.openssl.org/3.5/man3/SSL_set_quic_tls_cbs/) を使います。
-- QUIC Retry、相手からの鍵更新、受信ウィンドウ更新、タイマーによる再送に対応します。輻輳制御と損失回復は簡易実装です。パケットの再送では同じストリーム ID とオフセットを使います。
-- 応答は最終 `:status` を読み、FIN までのデータが揃った時点で完了と判定します。本文の内容、Content-Length、他のフィールドの妥当性は検証しません。[静的テーブルのステータス変換](src/quic/qpack.rt) は [RFC 9204 付録 A](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A) の 14 件とそれ以外のインデックスの拒否を関数単位で証明しています。QUIC と HTTP/3 全体の仕様適合性は証明対象外です。
-- ベンチマーク向けの実装です。暗号スイートは `TLS_AES_128_GCM_SHA256`、QPACK の動的テーブル容量は 0 です。送信する HEADERS フレームと受信するヘッダーブロックの上限は各 64 KiB です。送信には相手の初期ストリーム送信枠も必要です。
-- 0-RTT、`--tls-resume`、接続移行、サーバープッシュ、Alt-Svc 探索、HTTP/2 へのフォールバックには対応していません。`--http2` や `--h2c` との併用はできません。
+- `-p` defaults to 1. The peer’s stream limit also applies. With `--disable-keep-alive`, rthb sends one request per connection and accepts only `-p 1`.
+- Each connection uses one UDP socket. When setting `worker_connections` in nginx, allow room for concurrent streams as well.
+- rthb implements [QUIC I/O](src/quic.rt), [packet numbering and ACKs](src/quic/packet.rt), [stream reassembly](src/quic/wire.rt), and [HTTP/3 and QPACK](src/quic/http3.rt) in Rattle. The TLS handshake uses [OpenSSL’s external record layer callbacks](https://docs.openssl.org/3.5/man3/SSL_set_quic_tls_cbs/).
+- rthb supports QUIC Retry, peer-initiated key updates, receive window updates, and timer-based retransmission. Congestion control and loss recovery are simplified. Retransmitted stream data retains its original stream ID and offset.
+- rthb reads the final `:status` and counts a response as complete once all data up to the FIN has arrived. It does not validate the body contents, Content-Length, or other fields.
+- The [static table status lookup](src/quic/qpack.rt) has a function-level proof covering all 14 status entries in [RFC 9204 Appendix A](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A) and rejection of all other indices. The proof does not establish full QUIC or HTTP/3 compliance.
+- This implementation targets benchmarking. It uses `TLS_AES_128_GCM_SHA256` and a QPACK dynamic table capacity of zero. Outgoing HEADERS frames and incoming header blocks each have a 64 KiB limit. The request must also fit within the peer’s initial stream flow control window.
+- HTTP/3 mode does not support 0-RTT, `--tls-resume`, connection migration, server push, Alt-Svc discovery, or fallback to HTTP/2. You cannot combine `--http3` with `--http2` or `--h2c`.
 
-### 時間を指定する
+### Running for a fixed duration
 
-どの通信方式でも、件数の代わりに `-d` または `--duration` を使えます。
-時間指定時はパスの後ろに同時接続数だけを指定します。省略するとスレッド数と同じ接続数になります。
+All protocols accept `-d` or `--duration` in place of a request count.
+In a timed run, the only argument after the path is the optional connection count. It defaults to the thread count.
 
 ```sh
-# HTTP/1.1、8 スレッド、100 接続、10 秒間
+# HTTP/1.1 with 8 threads and 100 connections for 10 seconds
 ./bazel-bin/rthb -t 8 -d 10s 127.0.0.1:8080 / 100
 
-# h2c、8 スレッド、100 接続、各 100 ストリーム、30 秒間
+# h2c with 8 threads, 100 connections and 100 streams per connection for 30 seconds
 ./bazel-bin/rthb --h2c -t 8 -p 100 --duration 30s 127.0.0.1:8080 / 100
 ```
 
-時間は正の整数で指定します。`500ms`、`10s`、`2m`、`1h` に対応し、単位を省くと秒になります。
-全ワーカーが準備できた時点から接続開始を含めて計測し、共通の終了時刻を使います。
-期限は epoll のイベント取得ごとに判定します。最後のイベント群を処理した後、未完了のリクエストは待たずに接続を閉じ、集計から除外します。
-時間指定時の `elapsed` と RPS の分母は指定した時間です。接続の後片付けなどでプロセスの実行時間は少し長くなる場合があります。
+Use a positive integer with a time unit, such as `500ms`, `10s`, `2m`, or `1h`. The default unit is seconds.
+Timing starts once all workers are ready and includes connection setup. All workers share a deadline.
 
-### h2c（平文 HTTP/2）
+Workers check the deadline on each iteration of the epoll loop. After processing the last batch of events, they close the connections and exclude unfinished requests from the results.
+For timed runs, `elapsed` and the denominator for requests per second (RPS) both use the requested duration.
+Connection cleanup can make the process run slightly longer.
 
-既定では HTTP/1.1 を使います。`--h2c`（別名 `--http2`）を指定すると接続直後に HTTP/2 の接続プリフェイスを送ります。
-[HTTP/2 prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3) に対応した平文ポートを指定してください。
-TLS、HTTP/1.1 Upgrade、HTTP/1.1 への自動フォールバックは使いません。
+### h2c (cleartext HTTP/2)
+
+rthb defaults to HTTP/1.1. With `--h2c` (or `--http2` without TLS), it sends the HTTP/2 connection preface immediately after connecting.
+Use a cleartext port that supports [HTTP/2 prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3).
+This mode skips TLS and HTTP/1.1 Upgrade and never falls back to HTTP/1.1.
 
 ```sh
 ./bazel-bin/rthb --h2c -t 4 -p 16 127.0.0.1:8080 / 100000 32
 ```
 
-この例では 4 スレッド、合計 32 TCP 接続で 10 万件を送ります。`-p` または `--parallel` は **1 接続あたり**の同時ストリーム数です。
-既定は 1 で、例では最大 16、全接続で最大 512 件の応答を同時に待ちます。サーバーが通知する同時ストリーム上限も適用します。
-`--disable-keep-alive` を指定した場合は 1 接続 1 件となり、`-p` は 1 のみ指定できます。
+This example sends 100,000 requests across 4 threads and 32 TCP connections in total.
+`-p` or `--parallel` sets the maximum number of concurrent streams **per connection**. The default is 1.
+Here, each connection can have up to 16 outstanding requests, for a total of 512. The server’s concurrent stream limit also applies.
+With `--disable-keep-alive`, rthb sends one request per connection and accepts only `-p 1`.
 
-- 送信時は HPACK の動的テーブルに `:authority` と `:path`（`/` は静的テーブルを使用）を登録し、同じ接続の 2 件目以降はヘッダーブロックを 4 バイトに圧縮します。既定の 4 KiB に収まることを確認できない場合や、サーバーが容量を 4 KiB 未満に制限した場合は値を毎回送ります。
-- 受信側の HPACK 動的テーブルとサーバープッシュは無効です。応答の先頭の `:status` を読み、`END_STREAM` で完了と判定します。本文の長さと他のヘッダーは検証しません。圧縮後のヘッダーブロックの上限は 64 KiB です。
-- `RST_STREAM` や切断で失われたストリーム、`GOAWAY` の最終ストリーム ID を超えた送信済みのリクエストは `io_errors` に含め、再送しません。タイムアウトは TCP 接続単位です。
+- On the request side, rthb adds `:authority` and `:path` to the HPACK dynamic table, using the static table for `/`. From the second request on the same connection, the header block takes just 4 bytes. If rthb cannot confirm that the entries fit in the default 4 KiB table, or the server reduces the capacity below 4 KiB, it sends the values with every request.
+- The response decoder disables the HPACK dynamic table and server push. It reads the leading `:status` and marks the response complete at `END_STREAM`. It does not validate the body length or other headers. Compressed header blocks are limited to 64 KiB.
+- Streams lost to `RST_STREAM` or disconnection and requests already sent beyond the last stream ID in `GOAWAY` count as `io_errors`. rthb does not retry them. Timeouts apply to the entire TCP connection.
 
-#### フレーム処理の検証範囲
+#### What the HTTP/2 proofs cover
 
-[フレーム処理](src/h2/frames.rt) は通常の Rattle 方言で記述し、[ループ不変条件](proofs/Invariants.antt) を使って検証しています。
-受信バッファ内でフレームを切り出す際の境界と整数演算の安全性、返す消費バイト数が入力長以下であることを確認します。
-パディングのない DATA フレームが分割された場合は、本文をコピーせずに残りのバイト数を記録します。
-最後のバイトを受信した時点でフロー制御と `END_STREAM` を処理します。
-`consume` は読み取る量が入力長と残量を超えず、消費量と新しい残量の和が元の残量に一致することを検証しています。
+The [frame parser](src/h2/frames.rt) uses the standard Rattle dialect and [loop invariants](proofs/Invariants.antt).
+The proofs cover bounds and integer arithmetic when extracting frames from the receive buffer. They also show that the reported byte count never exceeds the input length.
 
-複数のストリームを使うときは、接続ごとに最大 1,024 要素の表を持ち、ID から配列内の候補位置を求めます。
-候補の ID が一致すれば定数時間で見つかります。衝突や `GOAWAY` 後の位置のずれがある場合は線形探索に戻ります。
-`locate` は候補表の内容にかかわらず、返す位置が配列内で ID が一致することと、見つからない場合は配列にその ID が存在しないことを証明しています。
+For a fragmented, unpadded DATA frame, rthb tracks the remaining byte count without copying the body.
+It handles flow control and `END_STREAM` when the last byte arrives.
+The proof for `consume` shows that it reads at most the available input and the remaining frame length, and that the consumed bytes plus the new remainder equal the original remainder.
 
-[送信処理](src/h2/encode.rt) では以下の関数の契約も検証しています。
+When multiplexing streams, each connection maintains a table of up to 1,024 entries that maps a stream ID to a candidate array position.
+A matching ID gives a constant-time lookup. Collisions or shifted positions after `GOAWAY` trigger a linear search.
+For any table contents, the proof for `locate` shows that a returned position is in bounds and has the requested ID, and that a failed lookup means the ID is absent from the array.
 
-- `fits` は符号化長に名前とエントリーの管理分 79 バイトを加えた値が 4 KiB 以下かを判定します。
-- `indexed` は渡されたストリーム ID の 4 バイトを保持し、ルートパスかどうかと `:scheme`（`http` または `https`）に応じて所定の 13 バイトを生成します。
-- `boundary` は毎回入力の末尾を超えずに前進し、テーブル更新の 1 バイトを含めてペイロードを 16 KiB 以内に収めます。
-- `control` は単一・先頭・中間・末尾の各フレームの種別とフラグを決めます。
-- `resize` は容量が 4 KiB 未満になると参照を停止し、容量が戻っても保留中の更新を維持します。
+The [request encoder](src/h2/encode.rt) also has verified contracts for the following functions.
 
-[受信側の HPACK ステータス解析](src/hpack/decode.rt) は、任意の入力に対して停止し、成功時には 101 を除く 100〜599 の値を返すことを検証しています。
-静的テーブルの 7 種類の対応、平文の 3 桁の十進変換、文字列を切り出す位置の範囲、Huffman の各桁の値域と消費ビット数（5 または 6）も検証対象です。
-[RFC 7541 付録 B](https://www.rfc-editor.org/rfc/rfc7541.html#appendix-B) のうち、`:status` の名前と値に使う全符号を [AnTT の仕様](specs/Lib.antt) に記述しました。
-任意の入力バイト列に対し、`huffman` の結果は、数字 3 桁と [5.2 節](https://www.rfc-editor.org/rfc/rfc7541.html#section-5.2) のパディングを読む仕様と、失敗時も含めて一致します。
-`status_name` が受理するのは、符号を連結して末尾に 1 を 2 ビット足した名前だけです。数字以外の一般の文字列の復号は対象外です。
-通信テストでは 200〜599 の全コードを平文と Huffman の両方で送信し、2xx とそれ以外の集計を確認します。
+- `fits` checks whether the encoded length plus 79 bytes for field names and entry overhead fits within 4 KiB.
+- `indexed` preserves all four bytes of the stream ID and produces the expected 13 bytes for the root or non-root path and the selected `:scheme` (`http` or `https`).
+- `boundary` advances without passing the end of the input and keeps the payload within 16 KiB, including the one-byte table size update.
+- `control` selects the frame type and flags for a single frame or the first, intermediate, and final frames of a sequence.
+- `resize` stops using dynamic references when capacity drops below 4 KiB and preserves any pending update even if capacity increases again.
 
-これらは関数単位の証明です。初回の HPACK 符号化と参照先の対応、HTTP/2 全体の仕様適合性、通信相手の動作は証明の対象外です。
+The [HPACK response status decoder](src/hpack/decode.rt) provably terminates for every input. On success it returns a value from 100 to 599, excluding 101.
+The proofs also cover the seven static table mappings, decimal conversion of three uncompressed digits, string slice bounds, and the value range and bit width (5 or 6 bits) of each Huffman-encoded digit.
 
-### スレッド数と同時接続数
+The [AnTT specification](specs/Lib.antt) includes every code from [RFC 7541 Appendix B](https://www.rfc-editor.org/rfc/rfc7541.html#appendix-B) used in the `:status` name and value.
+For any byte sequence, `huffman` agrees with the specification for three digits followed by the padding defined in [Section 5.2](https://www.rfc-editor.org/rfc/rfc7541.html#section-5.2), including on failure.
+`status_name` accepts only the concatenated codes for the name followed by two 1 bits. General decoding of nonnumeric strings is outside the scope of the proof.
+Integration tests send every status code from 200 through 599 in both plain and Huffman-encoded form and check the 2xx and non-2xx totals.
 
-`-t` または `--threads` でワーカースレッド数を指定します。既定は 1 です。
-同時接続数を省略すると、指定したスレッド数と同じ値になります。
+These proofs apply to individual functions. They exclude the correspondence between the initial HPACK encoding and later references, full HTTP/2 compliance, and peer behavior.
+
+
+### Threads and concurrent connections
+
+Use `-t` or `--threads` to set the number of worker threads. The default is 1.
+If you omit the connection count, it defaults to the thread count.
 
 ```sh
 ./bazel-bin/rthb --threads 4 127.0.0.1:8000 / 10000 100
 ```
 
-この例では 4 スレッドがそれぞれ最大 25 接続を使い、合計 10,000 件を送ります。
-スレッド数の上限は同時接続数です。件数指定時はリクエスト数も上限になります。上限を超える指定は自動で切り下げます。
+In this example, 4 threads use up to 25 connections each to send a total of 10,000 requests.
+rthb automatically caps the thread count at the number of concurrent connections and, for fixed-count runs, at the number of requests.
 
-各スレッドは独立した Linux の epoll で接続、送信、受信を処理します。
-受信バッファはワーカーごとに 64 KiB から始まり、1 回の読み取りで満杯になると 256 KiB に拡張し、その後も再利用します。
-開始時に同時接続数を均等に分けます。件数指定時は各ワーカーは割り当てられた接続ごとに 1 件ずつ送信し、その後は残りのリクエストを最大 64 件ずつ取得します。
-処理件数は全スレッドの合計です。件数指定時の経過時間は全体の実測値です。
+Each worker uses its own Linux epoll instance to manage connections, writes, and reads.
+Its reusable receive buffer starts at 64 KiB and grows to 256 KiB if a single read fills it.
+At startup, rthb divides the connections evenly among workers. In fixed-count runs, each worker sends one request per assigned connection, then claims the remaining requests in batches of up to 64.
+The results include requests from all threads. Fixed-count runs report the wall-clock time for the entire run.
 
-応答が続くときは、ワーカーが待機と再開を繰り返すコストを減らすため、epoll のイベントを繰り返し確認します。
-この間は CPU 使用率が高くなります。イベントが約 0.5 ミリ秒途切れると、次のイベントまでスリープする方式に戻ります。
+While responses keep arriving, workers poll epoll repeatedly to reduce the overhead of sleeping and waking up.
+This increases CPU usage. After about 0.5 ms without events, workers go back to sleeping until the next event.
 
-TCP 上の TLS ではハンドシェイク後に OpenSSL の先読みを有効にします。先読みしたレコードは次の epoll イベントを待たずに処理します。
-レコードの途中までしか届いていない場合は、残りが届くまで他の接続を処理します。
-HTTP/1.1 の TLS 接続では、epoll が一度に 8 件以上のイベントを返すと、その回の受信処理を済ませてから各接続の次の GET を送ります。
-同じ接続では応答が完了するまで次のリクエストを送りません。
-HTTP/2 では先読み分の処理後に空いたストリームをまとめて補充し、送信回数を減らします。
+For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
+If only part of a record has arrived, the worker handles other connections while waiting for the rest.
+For HTTP/1.1 over TLS, when epoll returns at least 8 events at once, the worker finishes reading the batch before sending the next GET on each connection.
+It always waits for the response to finish before sending another request on the same connection.
+For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
 
-HTTP/3 では順番どおりに届いたストリームのデータを受信バッファから直接解析し、フレームの未処理部分と順序が入れ替わったデータを保持します。
-1 接続 1 ストリームの場合は応答完了時にそのソケットの受信処理を切り上げます。epoll が一度に 8 件以上のイベントを返すと、ハンドシェイク確認済みの接続では次のリクエストの最終パケットをその回の最後に送信します。
+For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
+With one stream per connection, the worker stops reading from that socket for the current batch as soon as the response completes.
+When epoll returns at least 8 events at once, the worker defers the final packet of the next request until the end of the batch on connections with a confirmed handshake.
 
-複数ワーカーで HTTP/2 を多重化するときは、イベントを処理した直後に epoll が空なら、応答をまとめて受け取るために短く待ちます。
-各ワーカーは接続ごとに最初の 1 本を除いた処理中のストリームを合計し、その本数で待機時間を決めます。
+When multiple workers multiplex HTTP/2 streams, a worker waits briefly to collect more responses if epoll has no events immediately after processing a batch.
+To calculate the wait time, each worker counts active streams across its connections, excluding the first stream on each connection.
 
-| 追加ストリーム数 | 待機時間 |
+| Additional streams | Wait time |
 |---:|---:|
-| 0〜11 | 待機なし |
-| 12〜16 | 64 µs |
-| 17〜31 | 1 本あたり 4 µs |
-| 32〜127 | 128 µs |
-| 128 以上 | 1 本あたり 1 µs、最大 1 ms |
+| 0–11 | No wait |
+| 12–16 | 64 µs |
+| 17–31 | 4 µs per additional stream |
+| 32–127 | 128 µs |
+| 128 or more | 1 µs per additional stream, up to 1 ms |
 
-HTTP/1.1、単一ワーカー、1 接続 1 ストリームの場合はこの待機を行いません。
-実際の待機時間は OS のスケジューリングにより延びる場合があります。スループットを優先するため、個々の応答の処理は遅れることがあります。
+The wait does not apply to HTTP/1.1, single-worker runs, or runs with one stream per connection.
+OS scheduling can extend the wait. Batching favors throughput and may delay processing of individual responses.
 
-#### 時間と接続数の計算の検証範囲
+#### What the timing and connection allocation proofs cover
 
-[スケジュール計算](src/schedule.rt) では、各プロトコルが共用する次の処理を検証しています。
+The [scheduling code](src/schedule.rt) has proofs for the following calculations shared by all protocols.
 
-- 時間の数値と倍率の積が正の 64 ビット符号なし整数に収まるときだけ、ミリ秒への換算に成功します。
-- 時間指定時の epoll 待機は残りの整数ミリ秒と 50 ms の小さい方です。HTTP/2 の応答をまとめるための待機は、計算時点の残り時間以上になる場合は省略します。
-- ワーカーごとの接続数の差は最大 1 です。[累積接続数の仕様](specs/Lib.antt) を使い、各ワーカーの配分を順に加えると指定した合計に達することを検証します。
-- 件数指定時の予約単位は 1〜64 件で、最後の予約は未割り当ての件数までに収まります。
+- Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
+- In timed runs, the epoll timeout is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the HTTP/2 batching wait if it would equal or exceed the time remaining at the time of calculation.
+- Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
+- In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.
 
-[予約の帰納証明](proofs/Reservations.antt) は、件数指定時の共有カウンターに対する `fetch_add` を更新順に並べたモデルを使います。
-最初の接続分を含め、各時点で予約済みの件数はカウンターと指定件数の小さい方に一致します。
-異なる予約の範囲は重ならず、空の予約が返った時点ですべての件数が割り当て済みです。
-空の予約がワーカー数以下なら、指定件数が 32 ビットの上限でも 64 ビットのカウンターは一周しません。
+The [inductive proof of request reservations](proofs/Reservations.antt) models `fetch_add` operations on the shared counter in modification order for fixed-count runs.
+At every step, the number of reserved requests, including the initial requests for each connection, equals the smaller of the counter value and the requested total.
+Reservation ranges never overlap. Once a reservation returns empty, all requests have been assigned.
+If the number of empty reservations is at most the worker count, the 64-bit counter cannot wrap even at the maximum 32-bit request count.
 
-実装の `claim` がモデルの予約件数と一致すること、`refill` が最初の 1 件を消費して残りを保持すること、
-`take` が手元の残数を 1 件ずつ減らし、終了状態から発行を再開しないことも検証しています。
-モデルはアトミック操作の更新順と加算の意味を前提にします。スレッド実行全体とモデルの対応、OS の起床時刻、サーバーへの到達は証明対象外です。
+The proofs also show that `claim` returns the batch size predicted by the model, `refill` consumes the first request and retains the rest, and `take` decrements the local count one request at a time and never resumes issuing requests after reaching the terminal state.
+The model assumes the modification order and addition semantics of atomic operations. The proofs do not cover how the full execution of the threads corresponds to the model, when the OS wakes workers, or whether requests reach the server.
 
-### HTTP/1.1 の応答解析
+### HTTP/1.1 response parsing
 
-ステータス行やヘッダー行を読むときは [SIMD で 32 バイトずつ改行を検索](src/http/scan.rt)します。
-[AnTT の証明](proofs/Lib.antt) では、マスクの下位 32 ビットが各入力バイトと LF の比較結果に一致することを確認しています。
-残りが 32 バイト未満の部分は 1 バイトずつ調べ、受信境界で分割された CRLF にも対応します。
+When reading status and header lines, rthb [scans for line feeds 32 bytes at a time using SIMD](src/http/scan.rt).
+The [AnTT proof](proofs/Lib.antt) shows that the low 32 bits of the mask match the results of comparing each input byte with LF.
+The parser checks any remaining bytes individually and handles CRLF pairs split across reads.
 
-### HTTP/1.1 の接続の再利用
+### HTTP/1.1 connection reuse
 
-**Keep-Alive は既定で有効です。** 各接続で応答を最後まで読み取ってから次の GET を送ります。
-サーバーが `Connection: close` を返した場合や、応答の終わりを切断で判定する場合は次の GET に新しい接続を使います。
-HTTP/1.0 の応答では明示的に Keep-Alive が指定された場合のみ再利用します。HTTPS とパイプライン処理には未対応です。
+**Keep-Alive is enabled by default.** On each connection, rthb reads the entire response before sending the next GET.
+If the server sends `Connection: close` or closes the connection to signal the end of the response, rthb opens a new connection for the next GET.
+For HTTP/1.0 responses, rthb reuses the connection only if the server explicitly specifies Keep-Alive.
+These rules also apply to HTTP/1.1 over TLS. rthb does not use HTTP pipelining.
 
-毎回 TCP 接続を開く場合は次のように実行します。`Connection: close` を送信し、応答ごとに接続を閉じます。
+To open a new TCP connection for each request, use `--disable-keep-alive`. This sends `Connection: close` and closes the connection after each response.
 
 ```sh
 ./bazel-bin/rthb --disable-keep-alive 127.0.0.1:8000 / 100 8
 ```
 
-### 共通の集計方法
+### Interpreting the results
 
-接続開始または最後の送受信から約 5 秒間進捗がない接続はタイムアウトし、`io_errors` に含めます。
-同時接続数がファイル記述子の上限を超えるとソケット作成に失敗するため、必要に応じて `ulimit -n` を確認してください。
+Connections time out after about 5 seconds without progress, measured from the start of the connection attempt or the last read or write. Timeouts count as `io_errors`.
+If the connection count exceeds the file descriptor limit, socket creation fails. Check `ulimit -n` if needed.
 
-- `requests/sec` は結果が確定した件数（失敗を含む）を経過秒数で割った値です。
-- `2xx` は最終ステータスが 2xx で応答を最後まで読めた件数です。HTTP/1.1 の本文の長さは `Content-Length`、チャンク形式、または EOF で判定します。204 と 304 は本文なしとして扱います。
-- `other` はそれ以外の応答、`io_errors` は接続失敗、読み書きのエラー、不正なチャンク、本文の途中での切断などです。失敗したリクエストは再送しません。
-- 終了コードはすべて 2xx なら 0、失敗を含む場合や集計対象が 0 件の場合は 1、引数エラーは 2 です。
+- `requests/sec` is the number of requests with a known outcome, including failures, divided by elapsed seconds.
+- `2xx` counts responses that rthb read in full with a final 2xx status. For HTTP/1.1, rthb determines the body length using `Content-Length`, chunked transfer encoding, or EOF. It treats 204 and 304 responses as having no body.
+- `other` counts all other responses. `io_errors` includes connection failures, read and write errors, malformed chunks, and disconnects before the body is complete. rthb does not retry failed requests.
+- The exit code is 0 if all results are 2xx, 1 if any request failed or no results were recorded, and 2 for invalid arguments.
 
-## 動作確認
+## Tests
 
-ビルド後に `python3 tests/smoke.py` でローカルの一時サーバーを使ったテストを実行できます。
-複数スレッドの集計、接続の再利用と無効化、同時接続数、分割された応答、タイムアウト、接続拒否、終了コードを確認します。
+After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
 
-`python3 tests/h2c.py` ではローカルのテストサーバーで HTTP/2 の多重化、応答順の入れ替え、ヘッダーの分割、PING、GOAWAY、RST_STREAM を確認できます。
-`python3 tests/tls.py` は `openssl` コマンドで一時証明書を生成し、HTTPS、HTTP/2 の多重化、SNI、ALPN、証明書エラーをローカルで確認します。
+`python3 tests/h2c.py` uses a local server to test HTTP/2 multiplexing, out-of-order responses, fragmented headers, PING, GOAWAY, and RST_STREAM.
+`python3 tests/tls.py` generates temporary certificates with the `openssl` command and tests HTTPS, HTTP/2 multiplexing, SNI, ALPN, and certificate errors locally.
 
-`python3 tests/http3.py` は `http_v3_module` を組み込んだ nginx と `openssl` コマンドを使います。ローカルの UDP ポートで HTTP/3 の多重化、受信件数、Retry、パケット欠落時の再送と順序の入れ替え、長いパス、大きい応答、証明書エラーを確認します。
+`python3 tests/http3.py` requires nginx built with `http_v3_module` and the `openssl` command. It uses a local UDP port to test HTTP/3 multiplexing, request counts at the server, Retry, retransmission after packet loss, packet reordering, long paths, large responses, and certificate errors.
 
-`python3 tests/duration.py` で HTTP/1.1 と h2cの時間指定、未完了リクエストの扱い、引数エラーを確認できます。
-
-## wrk との比較
-
-`tests/compare.py` はローカルの同じ URL に対して両ツールを順番に実行し、各回の RPS と中央値を表示します。
-ラウンドごとに実行順を入れ替えます。両方とも HTTP/1.1 GET、Keep-Alive 有効、パイプラインなしです。
-この比較スクリプトでは wrk は時間指定、rthb は件数指定です。同程度の実行時間になるように `--seconds` と `--requests` を調整してください。
-ソケットエラーが出た場合は比較を中断します。比較には 2xx を返すサーバーを使ってください。
-
-以下は 32 論理 CPU のテスト環境での例です。nginx の 8 ワーカーを CPU 0,2,…,14 に、クライアントを 16,18,…,30 に割り当てます。
-別の環境では CPU の割り当てを調整してください。一般ユーザーでプロジェクトのルートから実行します。
-
-```sh
-bench_dir=$(mktemp -d)
-sed '/^worker_processes/a worker_cpu_affinity auto 0101010101010101;' tests/nginx.conf > "$bench_dir/nginx.conf"
-truncate -s 262144 "$bench_dir/payload"
-nginx -p "$bench_dir/" -c nginx.conf -e stderr
-
-cpus=16,18,20,22,24,26,28,30
-taskset -c "$cpus" python3 tests/compare.py 39876 -c 1024
-taskset -c "$cpus" python3 tests/compare.py 39876 -c 256
-taskset -c "$cpus" python3 tests/compare.py 39876 -c 256 --path /payload --requests 490000
-
-nginx -p "$bench_dir/" -c nginx.conf -e stderr -s quit
-```
-
-`/` は 2 バイトの本文、`/payload` は 256 KiB のファイルを返します。既定では 8 スレッドで 5 回ずつ測定します。
-
-## shb との比較
-
-同じ nginx の起動中に、`--shb` で shb の実行ファイルを指定すると、shb、rthb、shb の `--busy-poll` の順をラウンドごとにずらして測定します。
-全ツールが同じ件数を送信します。shb のレスポンスタイムアウトは既定の無効のままです。HTTP 200 を返すローカルのテスト用サーバーで実行してください。
-
-```sh
-taskset -c "$cpus" python3 tests/compare.py 39876 --shb ../shb/target/release/shb -c 1024 --requests 2000000 --rounds 3
-taskset -c "$cpus" python3 tests/compare.py 39876 --shb ../shb/target/release/shb -c 256 --requests 2000000 --rounds 3
-taskset -c "$cpus" python3 tests/compare.py 39876 --shb ../shb/target/release/shb -c 256 --path /payload --requests 230000 --rounds 3
-```
+`python3 tests/duration.py` checks timed HTTP/1.1 and h2c runs, handling of unfinished requests, and invalid arguments.
