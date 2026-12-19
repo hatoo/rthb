@@ -1,7 +1,20 @@
 // Bounds are established once for each header and payload.
 #![dialect(Rattle)]
 
-use super::{Counts, Session, MAX_FRAME};
+use super::{Counts, Session, DataTail, DATA, MAX_FRAME};
+
+#[inline]
+#[total]
+pub(super) fn consume(remaining: &mut usize, available: usize) -> usize
+    ensures bounds { result ≤ available × result ≤ remaining.old }
+    ensures exact { remaining.new + result ≡ remaining.old }
+    ensures complete { remaining.old ≤ available → remaining.new ≡ 0 }
+    ensures partial { available < remaining.old → result ≡ available }
+{
+    let used = (*remaining).min(available);
+    *remaining -= used;
+    used
+}
 
 pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) -> Option<usize>
     ensures consumed { (n : ℕ) → result ≡ Some n → n ≤ length input.now }
@@ -14,13 +27,18 @@ pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) ->
         if size > MAX_FRAME {
             return None;
         }
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
         if input.len() - pos < 9 + size {
+            if header[3] == DATA && header[4] & 8 == 0 {
+                let remaining = size - (input.len() - pos - 9);
+                session.tail = Some(DataTail { id, flags: header[4], size, remaining });
+                return Some(input.len());
+            }
             break;
         }
         pos += 9;
-        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
         let end = pos + size;
-        match session.receive(header[3], header[4], id, &input[pos..end], counts) {
+        match session.receive(header[3], header[4], id, &input[pos..end], size, counts) {
             None => return None,
             Some(()) => {}
         }

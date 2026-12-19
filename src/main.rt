@@ -94,7 +94,7 @@ impl Connection {
         Outcome::Pending
     }
 
-    fn ready(&mut self, ep: u32, slot: u32, request: &[u8], buf: &mut [u8], now: Instant) -> Outcome {
+    fn ready(&mut self, ep: u32, slot: u32, request: &[u8], buf: &mut Vec<u8>, now: Instant) -> Outcome {
         if self.connecting {
             match self.stream.take_error() {
                 Ok(None) => self.connecting = false,
@@ -104,26 +104,19 @@ impl Connection {
         if self.sent < request.len() {
             return self.send(ep, slot, request, false, now);
         }
-        // A full buffer often means the socket has more ready. Drain up to
-        // 256 KiB per turn, then let level-triggered epoll schedule it again.
-        for _ in 0..4 {
-            let n = match self.stream.read(buf) {
-                Ok(n) => n,
-                Err(e) => return retry_or_error(e.kind()),
-            };
-            self.last_progress = now;
-            match self.response.read(&buf[..n]) {
-                None => return Outcome::Error,
-                Some(Some(true)) => return Outcome::Success,
-                Some(Some(false)) => return Outcome::Other,
-                Some(None) => {
-                    if n < buf.len() {
-                        break;
-                    }
-                }
-            }
+        let n = match self.stream.read(buf) {
+            Ok(n) => n,
+            Err(e) => return retry_or_error(e.kind()),
+        };
+        self.last_progress = now;
+        let result = self.response.read(&buf[..n]);
+        grow_buffer(buf, n);
+        match result {
+            None => Outcome::Error,
+            Some(Some(true)) => Outcome::Success,
+            Some(Some(false)) => Outcome::Other,
+            Some(None) => Outcome::Pending,
         }
-        Outcome::Pending
     }
 }
 
@@ -156,12 +149,24 @@ struct Counts {
     errors: u64,
 }
 
+// Grow once per worker on a full read. Keep the large buffer off the
+// thread stack and bound each socket to one read per epoll turn.
+const INITIAL_READ: usize = 64 * 1024;
+const MAX_READ: usize = 256 * 1024;
+
+#[inline]
+fn grow_buffer(buf: &mut Vec<u8>, n: usize) {
+    if n == INITIAL_READ && buf.len() == INITIAL_READ {
+        buf.resize(MAX_READ, 0);
+    }
+}
+
 struct Worker<'a> {
     ep: u32,
     request: &'a [u8],
     budget: Budget<'a>,
     counts: Counts,
-    buf: [u8; 65536],
+    buf: Vec<u8>,
     now: Instant,
 }
 
@@ -211,7 +216,7 @@ fn run(ep: u32, addr: SocketAddr, request: &[u8], work: &Work, limit: u32, keep_
         ep, request,
         budget: Budget { pool: work, left: limit as usize, exhausted: false },
         counts: Counts { success: 0, other: 0, errors: 0 },
-        buf: [0; 65536],
+        buf: vec![0; INITIAL_READ],
         now: Instant::now(),
     };
     if work.parallel > 0 {

@@ -45,7 +45,17 @@ struct Stream {
     consumed: u32,
 }
 
+// An unpadded DATA payload is opaque. Retain its framing until the final
+// byte arrives, so EOF cannot turn a truncated response into a success.
+struct DataTail {
+    id: u32,
+    flags: u8,
+    size: usize,
+    remaining: usize,
+}
+
 struct Session {
+    tail: Option<DataTail>,
     streams: Vec<Stream>,
     // Low bits of the stream sequence number predict a dense vector position.
     // Hints can collide, and GOAWAY can invalidate them all.
@@ -76,6 +86,7 @@ impl Session {
         ]);
         update(&mut out, 0, WINDOW - 65535);
         let mut session = Session {
+            tail: None,
             streams: Vec::new(), hints: Vec::new(), next: 1, peer_limit: u32::MAX,
             // Two HPACK entries cost 32 bytes each plus the field names
             // (10 + 5) and values. Encoded length bounds the values.
@@ -142,7 +153,9 @@ impl Session {
         Some(())
     }
 
-    fn receive(&mut self, kind: u8, flags: u8, id: u32, body: &[u8], counts: &mut Counts) -> Option<()> {
+    // size includes the complete wire payload. For fragmented unpadded
+    // DATA the payload has already been consumed and body is empty.
+    fn receive(&mut self, kind: u8, flags: u8, id: u32, body: &[u8], size: usize, counts: &mut Counts) -> Option<()> {
         if !self.settings && kind != SETTINGS {
             return None;
         }
@@ -200,12 +213,12 @@ impl Session {
         let mut end = flags & END_STREAM != 0;
         if kind == DATA {
             if stream.code == 0 { return None; }
-            self.consumed += body.len() as u32;
+            self.consumed += size as u32;
             if self.consumed >= WINDOW / 2 {
                 update(&mut self.out, 0, self.consumed);
                 self.consumed = 0;
             }
-            stream.consumed += body.len() as u32;
+            stream.consumed += size as u32;
             if !end && stream.consumed >= WINDOW / 2 {
                 update(&mut self.out, id, stream.consumed);
                 stream.consumed = 0;
@@ -257,18 +270,38 @@ impl Session {
         Some(())
     }
 
-    fn read(&mut self, bytes: &[u8], counts: &mut Counts) -> Option<()> {
-        if self.partial.is_empty() {
-            let used = frames::parse(self, bytes, counts)?;
-            self.partial.extend_from_slice(&bytes[used..]);
-        } else {
+    fn read(&mut self, mut bytes: &[u8], counts: &mut Counts) -> Option<()> {
+        if !self.partial.is_empty() {
+            // Complete the header first. Only buffer the rest of the frame
+            // if the parser needs its contents (including padding).
+            if self.partial.len() < 9 {
+                let n = (9 - self.partial.len()).min(bytes.len());
+                self.partial.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                if self.partial.len() < 9 { return Some(()); }
+            }
+            let size = (word(&self.partial) >> 8) as usize;
+            if size > MAX_FRAME { return None; }
+            if self.partial[3] != DATA || self.partial[4] & 8 != 0 {
+                let n = (9 + size - self.partial.len()).min(bytes.len());
+                self.partial.extend_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                if self.partial.len() < 9 + size { return Some(()); }
+            }
             let mut data = std::mem::take(&mut self.partial);
-            data.extend_from_slice(bytes);
-            let used = frames::parse(self, &data, counts)?;
-            data.copy_within(used.., 0);
-            data.truncate(data.len() - used);
+            if frames::parse(self, &data, counts)? != data.len() { return None; }
+            data.clear();
             self.partial = data;
         }
+        if let Some(tail) = &mut self.tail {
+            let used = frames::consume(&mut tail.remaining, bytes.len());
+            if tail.remaining != 0 { return Some(()); }
+            let data = self.tail.take()?;
+            self.receive(DATA, data.flags, data.id, &[], data.size, counts)?;
+            bytes = &bytes[used..];
+        }
+        let used = frames::parse(self, bytes, counts)?;
+        self.partial.extend_from_slice(&bytes[used..]);
         Some(())
     }
 }
@@ -307,6 +340,7 @@ impl Connection {
                 Ok(n) => {
                     self.progress = now;
                     h2.read(&worker.buf[..n], &mut worker.counts)?;
+                    crate::grow_buffer(&mut worker.buf, n);
                 }
                 Err(e) => match e.kind() {
                     ErrorKind::WouldBlock | ErrorKind::Interrupted => {}

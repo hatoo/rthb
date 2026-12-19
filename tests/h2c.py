@@ -156,6 +156,38 @@ with client(3, (2, 1, 0), "-p", "8") as server:
                      frame(0, 8, 1, b"\x01ok\x00") +
                      frame(1, 5, 5, b"\x8d") + frame(1, 5, 1))
 
+# Split both the frame header and the payload. Following frames must start
+# at exactly the right offset, even when they arrive with the last byte.
+with client(2, (2, 0, 0), "-p", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(1, 4, 1, b"\x88"))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        data = frame(0, 1, 1, b"x" * 16384)
+        for part in (data[:6], data[6:100], data[100:-1]):
+            conn.sendall(part)
+            time.sleep(0.005)
+        padded = frame(0, 9, 3, b"\x01ok\x00")
+        conn.sendall(data[-1:] + frame(1, 4, 3, b"\x88") + padded[:-1])
+        time.sleep(0.005)
+        conn.sendall(padded[-1:])
+
+# Flow control accounts for the full DATA length exactly once, even when
+# a read spans many frames. Check connection and stream credit at 8 MiB.
+with client(1, (1, 0, 0)) as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(1, 4, 1, b"\x88"))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        data = frame(0, 0, 1, b"x" * 16384)
+        conn.sendall(data[:100])
+        time.sleep(0.005)
+        conn.sendall(data[100:] + data * 511)
+        for sid in (0, 1):
+            assert read_frame(reader) == (8, 0, sid, struct.pack("!I", 8 * 1024 * 1024))
+        conn.sendall(frame(0, 1, 1))
+
 # Keep stream 1 live while 3,5,... finish. The new IDs
 # reuse the position predicted for the slow stream.
 with client(33, (31, 1, 1), "-p", "2") as server:
@@ -236,7 +268,8 @@ for invalid in (name[:-1] + b"\xa2\x03200", b"\x08\x82\xff\xff",
         with conn, reader:
             conn.sendall(settings + frame(1, 5, 1, invalid))
 
-for bad in (settings + frame(1, 5, 1, b"\x88" * 16385),
+for bad in (settings + frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"abc")[:-1],
+            settings + frame(1, 5, 1, b"\x88" * 16385),
             settings + frame(1, 13, 1, b""),
             settings + frame(1, 13, 1, b"\x02\x88"),
             settings + frame(1, 5, 1, b"\x88")[:-1],
