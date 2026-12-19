@@ -330,7 +330,11 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                     if extra >= 1000 { break; }
                 }
             }
-            let target = schedule::coalesce_target(extra);
+            let target = if worker.budget.pool.http3 {
+                schedule::quic_coalesce_target(extra)
+            } else {
+                schedule::coalesce_target(extra)
+            };
             if target != 0 {
                 let remaining = match deadline {
                     Some(end) => end.saturating_duration_since(Instant::now()).as_nanos(),
@@ -407,7 +411,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         parallel,
         tls,
         http3,
-        coalesce: !http3 && workers > 1 && parallel > 1,
+        coalesce: workers > 1 && parallel > 1,
     };
     let work = &pool;
     let stop = OnceLock::new();

@@ -1,4 +1,4 @@
-// Pure arithmetic shared by the HTTP/1.1 and h2c event loops.
+// Pure arithmetic shared by all protocol event loops.
 #![dialect(Rattle)]
 
 use super::Budget;
@@ -41,6 +41,19 @@ pub(super) fn coalesce_target(extra: usize) -> usize
     if extra < 12 { return 0; }
     if extra >= 128 { return extra; }
     (extra * 4).max(64).min(128)
+}
+
+// Let UDP datagrams accumulate only under high concurrency. Keep the
+// pause short even for large batches to limit receive queue pressure.
+#[inline]
+#[total]
+pub(super) fn quic_coalesce_target(extra: usize) -> usize
+    ensures sparse { extra < 128 → result ≡ 0 }
+    ensures busy { 128 ≤ extra → extra < 1000 → result ≡ 64 }
+    ensures dense { 1000 ≤ extra → result ≡ 512 }
+{
+    if extra >= 1000 { return 512; }
+    if extra >= 128 { 64 } else { 0 }
 }
 
 // Zero means skip coalescing. The deadline is measured in nanoseconds,

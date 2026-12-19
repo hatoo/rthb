@@ -80,6 +80,7 @@ pub(crate) struct Connection {
     growth: usize,
     pto_ms: u64,
     streams: Vec<Response>,
+    hints: Vec<usize>,
     uni: Vec<Uni>,
     next: u64,
     max_streams: u64,
@@ -123,7 +124,7 @@ impl Connection {
             spaces: [Space::new(), Space::new(), Space::new()],
             crypto: [Input::new(), Input::new()], crypto_sent: [0; 2], level: 0, confirmed: false, phase: false,
             sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
-            streams: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
+            streams: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
             max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
             credit: CONNECTION_WINDOW, out: Vec::new(), datagram: Vec::with_capacity(1200),
             ack_bytes: Vec::new(), draining: false,
@@ -278,6 +279,26 @@ impl Connection {
         Some(())
     }
 
+    // Client bidirectional stream IDs advance by four. A late response
+    // can collide with a newer stream, so always verify the full ID.
+    fn locate(&self, id: u64) -> Option<usize> {
+        if !self.hints.is_empty() {
+            let i = self.hints[(id as usize >> 2) & (self.hints.len() - 1)];
+            if i < self.streams.len() && self.streams[i].id == id { return Some(i); }
+        }
+        self.streams.iter().position(|s| s.id == id)
+    }
+
+    fn remember(&mut self, id: u64, index: usize) {
+        let size = self.hints.len();
+        if size != 0 { self.hints[(id as usize >> 2) & (size - 1)] = index; }
+    }
+
+    fn remove_stream(&mut self, i: usize) {
+        self.streams.swap_remove(i);
+        if i < self.streams.len() { self.remember(self.streams[i].id, i); }
+    }
+
     fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, counts: &mut Counts) -> Option<()> {
         if id % 4 == 3 {
             if id / 4 >= 8 || offset + data.len() as u64 > 65536 { return None; }
@@ -297,7 +318,7 @@ impl Connection {
             return Some(());
         }
         if id % 4 != 0 || id >= self.next { return None; }
-        let Some(i) = self.streams.iter().position(|s| s.id == id) else { return Some(()) };
+        let Some(i) = self.locate(id) else { return Some(()) };
         let stream = &mut self.streams[i];
         if offset + data.len() as u64 > stream.credit { return None; }
         let before = stream.input.offset;
@@ -311,7 +332,7 @@ impl Connection {
         }
         if let Some(code) = status {
             if code < 300 { counts.success += 1; } else { counts.other += 1; }
-            self.streams.swap_remove(i);
+            self.remove_stream(i);
         } else if stream.credit - stream.input.offset < WINDOW / 2 {
             stream.credit = stream.input.offset + WINDOW;
             put(&mut self.out, 17);
@@ -335,8 +356,8 @@ impl Connection {
                     r.int()?; r.int()?;
                     if id % 4 != 0 || id >= self.next { return None; }
                     if id + 4 == self.next { self.partial = 0; }
-                    if let Some(i) = self.streams.iter().position(|s| s.id == id) {
-                        self.streams.swap_remove(i);
+                    if let Some(i) = self.locate(id) {
+                        self.remove_stream(i);
                         counts.errors += 1;
                     }
                 }
@@ -460,6 +481,11 @@ impl Connection {
                         || self.written + size > self.max_data { break; }
                     if !self.reserved && (!keep || !worker.budget.take()) { break; }
                     self.reserved = false;
+                    if self.streams.len() == 1 && self.hints.is_empty() {
+                        let limit = worker.budget.pool.parallel.min(1024) as usize;
+                        self.hints.resize(limit.next_power_of_two(), 0);
+                    }
+                    self.remember(self.next, self.streams.len());
                     self.streams.push(Response::new(self.next, WINDOW));
                     self.next += 4;
                     self.written += size;
@@ -551,5 +577,5 @@ impl Client for Connection {
         } else { 0 }
     }
 
-    fn extra_streams(&self) -> usize { 0 }
+    fn extra_streams(&self) -> usize { self.streams.len().saturating_sub(1) }
 }

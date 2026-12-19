@@ -188,19 +188,21 @@ It always waits for the response to finish before sending another request on the
 For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
+For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
 With one stream per connection, the worker stops reading from that socket for the current batch as soon as the response completes.
 When epoll returns at least 8 events at once, the worker defers the final packet of the next request until the end of the batch on connections with a confirmed handshake.
 
-When multiple workers multiplex HTTP/2 streams, a worker waits briefly to collect more responses if epoll has no events immediately after processing a batch.
+When multiple workers multiplex HTTP/2 or HTTP/3 streams, a worker can wait briefly to collect more responses if epoll has no events immediately after processing a batch.
 To calculate the wait time, each worker counts active streams across its connections, excluding the first stream on each connection.
 
-| Additional streams | Wait time |
-|---:|---:|
-| 0–11 | No wait |
-| 12–16 | 64 µs |
-| 17–31 | 4 µs per additional stream |
-| 32–127 | 128 µs |
-| 128 or more | 1 µs per additional stream, up to 1 ms |
+| Additional streams | HTTP/2 wait | HTTP/3 wait |
+|---:|---:|---:|
+| 0–11 | No wait | No wait |
+| 12–16 | 64 µs | No wait |
+| 17–31 | 4 µs per additional stream | No wait |
+| 32–127 | 128 µs | No wait |
+| 128–999 | 1 µs per additional stream | 64 µs |
+| 1,000 or more | 1 ms | 512 µs |
 
 The wait does not apply to HTTP/1.1, single-worker runs, or runs with one stream per connection.
 OS scheduling can extend the wait. Batching favors throughput and may delay processing of individual responses.
@@ -210,7 +212,7 @@ OS scheduling can extend the wait. Batching favors throughput and may delay proc
 The [scheduling code](src/schedule.rt) has proofs for the following calculations shared by all protocols.
 
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
-- In timed runs, the epoll timeout is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the HTTP/2 batching wait if it would equal or exceed the time remaining at the time of calculation.
+- In timed runs, the epoll timeout is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.
 

@@ -128,8 +128,8 @@ http {{
         location = /fragmented.bin {{
             add_header X-Long "{'a' * 3000}";
         }}
-        location = /single {{
-            access_log {root}/single.log port_only;
+        location = /logged {{
+            access_log {root}/requests.log port_only;
             return 200 "ok";
         }}
         location = /missing {{ return 404; }}
@@ -160,9 +160,14 @@ http {{
             check(port, 1)
             # Multiple ready sockets share a send batch. Verify the exact
             # budget on both sides, including a partial final batch.
-            check(port, 4099, "-p", "1", "-t", "2", connections=64, path="/single")
-            ports = (root / "single.log").read_text().splitlines()
+            check(port, 4099, "-p", "1", "-t", "2", connections=64, path="/logged")
+            ports = (root / "requests.log").read_text().splitlines()
             assert len(ports) == 4099 and len(set(ports)) == 64
+            # Reuse stream lookup slots over many batches, including a
+            # partial last batch with a non-power-of-two stream limit.
+            check(port, 10003, "-p", "97", "-t", "2", connections=8, path="/logged")
+            ports = (root / "requests.log").read_text().splitlines()[len(ports):]
+            assert len(ports) == 10003 and len(set(ports)) == 8
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")
@@ -171,11 +176,16 @@ http {{
             check(port, 4, path="/missing", result=1)
             check(port, 1, path="/body.bin")
             check(port, None, "-p", "8", "-t", "2", connections=4)
+            # With 12 connections per worker, each worker can exceed
+            # 1,000 additional streams and use the longer batching wait.
+            check(port, None, "-p", "100", "-t", "2", connections=24)
             check(port, 1, trust=False, result=1)
             check(port, 1, "--server-name", "wrong.example", result=1)
             check(retry, 500, "-p", "10", connections=2)
             with loss(retry) as relay:
                 check(relay, 2, path="/fragmented.bin")
+            with loss(retry) as relay:
+                check(relay, 19, "-p", "3", path="/fragmented.bin")
             for flags in (["--http2"], ["--h2c"], ["--tls-resume"],
                           ["--disable-keep-alive", "-p", "2"]):
                 check(port, 1, *flags, result=2)
