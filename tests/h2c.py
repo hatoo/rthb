@@ -195,6 +195,47 @@ with client(2, (2, 0, 0), "--disable-keep-alive") as server:
         with conn, reader:
             conn.sendall(settings + ok)
 
+# Exercise every final status in both encodings against the real receiver.
+def huffman_digits(code):
+    symbols = ("00000", "00001", "00010", "011001", "011010",
+               "011011", "011100", "011101", "011110", "011111")
+    bits = "".join(symbols[int(c)] for c in str(code))
+    bits += "1" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+with client(800, (200, 600, 0)) as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for i in range(800):
+            sid = 2 * i + 1
+            if i:
+                assert read_frame(reader)[:3] == (1, 5, sid)
+            code = 200 + i // 2
+            text = huffman_digits(code) if i % 2 else str(code).encode()
+            prefix = len(text) | (0x80 if i % 2 else 0)
+            conn.sendall(frame(1, 5, sid, b"\x20\x08" + bytes([prefix]) + text))
+
+# Literal Huffman :status, including the two EOS prefix bits in its name.
+name = b"\x00\x85\xb8\x84\x8d\x36\xa3"
+with client(1, (1, 0, 0)) as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(1, 4, 1, name + b"\x82" + huffman_digits(103))
+                     + frame(1, 5, 1, name + b"\x82" + huffman_digits(200)))
+
+for invalid in (name[:-1] + b"\xa2\x03200", b"\x08\x82\xff\xff",
+                b"\x08\x82" + huffman_digits(101), b"\x08\x83" + huffman_digits(600),
+                b"\x87", b"\x8f", b"\xff\x00", b"\x21\x88", b"\x08\x7f",
+                b"\x08\x0320", b"\x08\x03099", b"\x08\x03600",
+                b"\x08\x82\x10\x00", b"\x08\x83\x10\x01\xff"):
+    with client(1, (0, 0, 1)) as server:
+        conn, reader = accept(server)
+        with conn, reader:
+            conn.sendall(settings + frame(1, 5, 1, invalid))
+
 for bad in (settings + frame(1, 5, 1, b"\x88" * 16385),
             settings + frame(1, 13, 1, b""),
             settings + frame(1, 13, 1, b"\x02\x88"),

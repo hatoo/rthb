@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use None, Some, length, ℕ, ◌-◌, ◌<◌, ◌≢◌, ◌≤◌
-from Rattle.rthb.crate.given use h2-frames-locate-given, h2-frames-parse-given
+from Rattle.rthb.crate.given use h2-frames-locate-given, h2-frames-parse-given, hpack-decode-status-given
 from native.List use get_elem?
 
 abbrev pub h2-frames-parse {𝓁} : h2-frames-parse-given {𝓁, _}
@@ -15,4 +15,10 @@ h2-frames-locate = record {
   loop-i = λ now. (j : ℕ) → j < now.i →
     elim (get_elem? now.streams.now j) [ Some s ↦ s.id ≢ now.id | None ↦ ⊥ ];
   loop-i-measure = λ now. length now.streams - now.i;
+}
+
+abbrev pub hpack-decode-status {𝓁} : hpack-decode-status-given {𝓁, _}
+hpack-decode-status = record {
+  loop-pos = λ now. now.pos ≤ length now.block.now;
+  loop-pos-measure = λ now. length now.block - now.pos;
 }

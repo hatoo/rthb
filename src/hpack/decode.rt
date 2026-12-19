@@ -1,0 +1,164 @@
+// Only the first field (:status) is needed by the benchmark.
+#![dialect(Rattle)]
+
+#[inline]
+#[total]
+fn checked(code: u32) -> Option<u32>
+    ensures accepted { (n : ℕ) → result ≡ Some n → n ≡ code × 100 ≤ n × n ≤ 599 × n ≢ 101 }
+    ensures complete { 100 ≤ code → code ≤ 599 → code ≢ 101 → result ≡ Some code }
+{
+    if code < 100 || code == 101 || code > 599 { None } else { Some(code) }
+}
+
+// The high bit is part of the tag. Extended indices cannot name :status.
+#[inline]
+#[total]
+fn indexed(tag: u8) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
+    ensures lower { tag < 136 → result ≡ None }
+    ensures upper { 142 < tag → result ≡ None }
+    ensures ok { tag ≡ 136 → result ≡ Some 200 }
+    ensures empty { tag ≡ 137 → result ≡ Some 204 }
+    ensures partial { tag ≡ 138 → result ≡ Some 206 }
+    ensures cached { tag ≡ 139 → result ≡ Some 304 }
+    ensures bad { tag ≡ 140 → result ≡ Some 400 }
+    ensures missing { tag ≡ 141 → result ≡ Some 404 }
+    ensures error { tag ≡ 142 → result ≡ Some 500 }
+{
+    if tag < 0x88 || tag > 0x8e { return None; }
+    Some([200, 204, 206, 304, 400, 404, 500][(tag - 0x88) as usize])
+}
+
+#[inline]
+#[total]
+fn decimal(a: u8, b: u8, c: u8) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
+    ensures complete {
+        49 ≤ a → a ≤ 53 → 48 ≤ b → b ≤ 57 → 48 ≤ c → c ≤ 57 →
+        (a - 48) * 100 + (b - 48) * 10 + (c - 48) ≢ 101 →
+        result ≡ Some ((a - 48) * 100 + (b - 48) * 10 + (c - 48)) }
+    ensures digits {
+        (n : ℕ) → result ≡ Some n → 48 ≤ a × a ≤ 57 × 48 ≤ b × b ≤ 57 × 48 ≤ c × c ≤ 57
+        × n ≡ (a - 48) * 100 + (b - 48) * 10 + (c - 48) }
+{
+    if a < 48 || a > 57 || b < 48 || b > 57 || c < 48 || c > 57 {
+        return None;
+    }
+    checked((a - 48) as u32 * 100 + (b - 48) as u32 * 10 + (c - 48) as u32)
+}
+
+// Only lengths 2, 3, 5 and 7 are possible for the encoded digits or
+// name. An extended length (prefix 127) can never represent these.
+#[inline]
+#[total]
+fn field<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], bool)>
+    ensures bounds { (f : _) → result ≡ Some f → pos.old < pos.new × pos.new ≤ length bytes.now }
+    ensures bounded_read { (f : _) → result ≡ Some f → pos.new ≤ pos.old + 127 }
+    ensures failure { result ≡ None → pos.new ≡ pos.old }
+{
+    if *pos >= bytes.len() { return None; }
+    let prefix = bytes[*pos];
+    let len = (prefix & 127) as usize;
+    let start = *pos + 1;
+    if len == 127 || len > bytes.len() - start { return None; }
+    *pos = start + len;
+    Some((&bytes[start..*pos], prefix >= 128))
+}
+
+#[inline]
+#[total]
+fn status_name(name: &[u8]) -> bool
+    ensures accepted { result ≡ true → name.now ≡ specs.status_name }
+    ensures complete { name.now ≡ specs.status_name → result ≡ true }
+{
+    name == b"\xb8\x84\x8d\x36\xa3"
+}
+
+#[total]
+pub fn status(block: &[u8]) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
+{
+    let mut pos = 0usize;
+    while pos < block.len() {
+        let tag = block[pos];
+        if tag >= 128 { return indexed(tag); }
+        pos += 1;
+        // The advertised decoder table size is zero.
+        if tag == 0x20 { continue; }
+        if tag >= 0x20 && tag < 0x40 { return None; }
+        let index = if tag >= 64 { tag - 64 } else { tag & 15 };
+        if index == 0 {
+            let (name, compressed) = field(block, &mut pos)?;
+            if compressed {
+                if !status_name(name) { return None; }
+            } else if name != b":status" { return None; }
+        } else if index < 8 || index > 14 { return None; }
+        let (value, compressed) = field(block, &mut pos)?;
+        if compressed { return checked(huffman(value)?); }
+        if value.len() != 3 { return None; }
+        return decimal(value[0], value[1], value[2]);
+    }
+    None
+}
+
+// HPACK digit codes are 00000..00010 and 011001..011111.
+#[inline]
+#[total]
+fn digit(bits: u32, left: &mut usize) -> Option<u32>
+    ensures table { result ≡ specs.digit bits left.old }
+    ensures consumed { (n : ℕ) → result ≡ Some n → left.new ≡ left.old - specs.width n }
+    ensures valid { (n : ℕ) → result ≡ Some n → n ≤ 9 }
+    ensures short { (n : ℕ) → result ≡ Some n → n ≤ 2 → left.new + 5 ≡ left.old }
+    ensures long { (n : ℕ) → result ≡ Some n → 3 ≤ n → left.new + 6 ≡ left.old }
+    ensures progress { (n : ℕ) → result ≡ Some n → left.new < left.old }
+    ensures failure { result ≡ None → left.new ≡ left.old }
+{
+    if *left < 5 || *left > 24 { return None; }
+    let top = (bits >> (*left - 5)) & 31;
+    if top <= 2 {
+        *left -= 5;
+        return Some(top);
+    }
+    if *left < 6 { return None; }
+    let symbol = (bits >> (*left - 6)) & 63;
+    if symbol < 25 || symbol > 31 { return None; }
+    *left -= 6;
+    Some(symbol - 22)
+}
+
+#[total]
+fn huffman(text: &[u8]) -> Option<u32>
+    ensures exact { result ≡ specs.status_value text.now }
+    ensures size { (n : ℕ) → result ≡ Some n → 2 ≤ length text.now × length text.now ≤ 3 }
+    ensures value { (n : ℕ) → result ≡ Some n → n ≤ 999 }
+{
+    if text.len() < 2 || text.len() > 3 { return None; }
+    let bits = text[0] as u32 * 256 + text[1] as u32;
+    if text.len() == 3 { return triple(bits * 256 + text[2] as u32, 24); }
+    triple(bits, 16)
+}
+
+#[inline]
+#[total]
+fn triple(bits: u32, size: usize) -> Option<u32>
+    ensures exact { result ≡ specs.triple bits size }
+    ensures value { (n : ℕ) → result ≡ Some n → n ≤ 999 }
+{
+    let mut left = size;
+    let a = digit(bits, &mut left)?;
+    let b = digit(bits, &mut left)?;
+    let c = digit(bits, &mut left)?;
+    finish(bits, left, a * 100 + b * 10 + c)
+}
+
+#[inline]
+#[total]
+fn finish(bits: u32, left: usize, value: u32) -> Option<u32>
+    ensures exact { result ≡ specs.finish bits left value }
+    ensures kept { (n : ℕ) → result ≡ Some n → n ≡ value }
+{
+    if left > 7 { return None; }
+    let padding = [0u32, 1, 3, 7, 15, 31, 63, 127][left];
+    if bits & padding != padding { return None; }
+    Some(value)
+}
