@@ -1,0 +1,108 @@
+// Bounds are established once for each header and payload.
+#![dialect(Rattle)]
+
+use super::{Counts, Session, MAX_FRAME};
+
+pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) -> Option<usize>
+    ensures consumed { (n : ℕ) → result ≡ Some n → n ≤ length input.now }
+{
+    let mut pos = 0usize;
+    while input.len() - pos >= 9 {
+        let header = &input[pos..pos + 9];
+        let word = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let size = (word >> 8) as usize;
+        if size > MAX_FRAME {
+            return None;
+        }
+        if input.len() - pos < 9 + size {
+            break;
+        }
+        pos += 9;
+        let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        let end = pos + size;
+        match session.receive(header[3], header[4], id, &input[pos..end], counts) {
+            None => return None,
+            Some(()) => {}
+        }
+        pos = end;
+    }
+    Some(pos)
+}
+
+ghost { from native.List use get_elem? };
+
+// Client stream IDs are odd. Discard the constant low bit before masking.
+#[inline]
+#[total]
+fn bucket(id: u32, size: usize) -> usize
+    requires { 0 < size }
+    ensures { result < size }
+{
+    (size - 1) & (id as usize >> 1)
+}
+
+#[inline]
+#[total]
+pub(super) fn remember(hints: &mut [usize], id: u32, index: usize) {
+    let size = hints.len();
+    if size != 0 {
+        hints[bucket(id, size)] = index;
+    }
+}
+
+// A stale hint is harmless: check the full stream id before accepting it.
+#[inline]
+#[total]
+pub(super) fn locate(streams: &[super::Stream], id: u32, hints: &[usize]) -> Option<usize>
+    ensures bound { (i : ℕ) → result ≡ Some i → i < length streams.now }
+    ensures hit {
+        (i : ℕ) → result ≡ Some i →
+            elim (get_elem? streams.now i) [ Some s ↦ s.id ≡ id | None ↦ ⊥ ] }
+    ensures miss {
+        result ≡ None → (i : ℕ) → i < length streams.now →
+            elim (get_elem? streams.now i) [ Some s ↦ s.id ≢ id | None ↦ ⊥ ] }
+{
+    let hint = if hints.len() == 0 { 0 } else { hints[bucket(id, hints.len())] };
+    if hint < streams.len() {
+        if streams[hint].id == id {
+            return Some(hint);
+        }
+    }
+    let mut i = 0usize;
+    while i < streams.len() {
+        if streams[i].id == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// A padded HEADERS or DATA frame includes its pad length in the first byte.
+#[inline]
+#[total]
+pub(super) fn unpad(body: &[u8]) -> Option<&[u8]>
+    ensures shorter {
+        (payload : _) → result ≡ Some payload → length payload.now < length body.now }
+{
+    if body.len() == 0 {
+        return None;
+    }
+    let pad = body[0] as usize;
+    if pad >= body.len() {
+        return None;
+    }
+    Some(&body[1..body.len() - pad])
+}
+
+// Use the proven bound here, before returning to the Rust dialect.
+#[inline]
+#[total]
+pub(super) fn stream_mut<'a>(streams: &'a mut [super::Stream], id: u32, hints: &[usize])
+    -> Option<(usize, &'a mut super::Stream)>
+{
+    match locate(streams, id, hints) {
+        Some(i) => Some((i, &mut streams[i])),
+        None => None,
+    }
+}

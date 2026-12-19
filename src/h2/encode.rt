@@ -1,0 +1,90 @@
+// Request-side HPACK and HTTP/2 framing.
+#![dialect(Rattle)]
+
+use super::{HEADERS, END_STREAM, END_HEADERS, MAX_FRAME, CONTINUATION, frame};
+
+// Encoded length bounds the total literal value length. Each dynamic
+// entry also costs 32 bytes and its name (:authority and :path).
+#[inline]
+#[total]
+pub(super) fn fits(encoded: usize) -> bool
+    ensures safe { result ≡ true → encoded + 32 + 10 + 32 + 5 ≤ 4096 }
+    ensures full { encoded + 79 ≤ 4096 → result ≡ true }
+{
+    encoded <= 4096 - 79
+}
+
+#[inline]
+#[total]
+pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool) -> [u8; 13]
+    ensures static_path {
+        root ≡ true →
+        result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 134, 190, 132 ] }
+    ensures dynamic_path {
+        root ≡ false →
+        result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 134, 191, 190 ] }
+{
+    let (authority, path) = if root { (0xbe, 0x84) } else { (0xbf, 0xbe) };
+    [0, 0, 4, HEADERS, END_STREAM | END_HEADERS, a, b, c, d, 0x82, 0x86, authority, path]
+}
+
+#[inline]
+#[total]
+fn boundary(pos: usize, len: usize, reset: bool) -> usize
+    requires { pos < len }
+    ensures progress { pos < result × result ≤ len }
+    ensures size { result ≤ pos + 16384 }
+    ensures update { reset ≡ true → result + 1 ≤ pos + 16384 }
+    ensures filled { result < len → pos + 16383 ≤ result }
+    ensures normal { reset ≡ false → result < len → result ≡ pos + 16384 }
+{
+    let cap = if reset { MAX_FRAME - 1 } else { MAX_FRAME };
+    if len - pos > cap { pos + cap } else { len }
+}
+
+// A reduction disables reuse until reconnect. A later increase must
+// neither revive stale entries nor cancel an outstanding size update.
+#[inline]
+#[total]
+pub(super) fn resize(indexed: bool, reset: bool, capacity: u32) -> (bool, bool)
+    ensures reduced { capacity < 4096 → result ≡ (false, true) }
+    ensures unchanged { 4096 ≤ capacity → result ≡ (indexed, reset) }
+{
+    if capacity < 4096 { (false, true) } else { (indexed, reset) }
+}
+
+#[inline]
+#[total]
+fn control(pos: usize, end: usize, len: usize) -> (u8, u8)
+    ensures single { pos ≡ 0 → end ≡ len → result ≡ (1, 5) }
+    ensures first { pos ≡ 0 → end ≢ len → result ≡ (1, 1) }
+    ensures middle { pos ≢ 0 → end ≢ len → result ≡ (9, 0) }
+    ensures last { pos ≢ 0 → end ≡ len → result ≡ (9, 4) }
+{
+    let kind = if pos == 0 { HEADERS } else { CONTINUATION };
+    let mut flags = if pos == 0 { END_STREAM } else { 0 };
+    if end == len {
+        flags |= END_HEADERS;
+    }
+    (kind, flags)
+}
+
+pub(super) fn literal(out: &mut Vec<u8>, id: u32, request: &[u8], reset: bool) {
+    let mut pos = 0usize;
+    while pos < request.len() {
+        let update = pos == 0 && reset;
+        let end = boundary(pos, request.len(), update);
+        let (kind, flags) = control(pos, end, request.len());
+        if update {
+            out.extend_from_slice(&((end + 1) as u32).to_be_bytes()[1..]);
+            out.push(kind);
+            out.push(flags);
+            out.extend_from_slice(&id.to_be_bytes());
+            out.push(0x20);
+            out.extend_from_slice(&request[..end]);
+        } else {
+            frame(out, kind, flags, id, &request[pos..end]);
+        }
+        pos = end;
+    }
+}

@@ -1,0 +1,215 @@
+"""Exercise h2c framing and stream accounting with a tiny scripted peer."""
+
+import socket
+import struct
+import subprocess
+import time
+from contextlib import contextmanager
+
+
+def frame(kind, flags, stream, body=b""):
+    return struct.pack("!IBI", len(body) << 8 | kind, flags, stream) + body
+
+
+def read_frame(reader):
+    header, flags, stream = struct.unpack("!IBI", reader.read(9))
+    length = header >> 8
+    body = reader.read(length)
+    assert len(body) == length
+    return header & 255, flags, stream, body
+
+
+def accept(server, path="/test?a=1"):
+    conn, _ = server.accept()
+    conn.settimeout(3)
+    reader = conn.makefile("rb")
+    assert reader.read(24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    settings = read_frame(reader)
+    assert settings[:3] == (4, 0, 0)
+    assert (1, 0) in list(struct.iter_unpack("!HI", settings[3]))
+    assert read_frame(reader)[:3] == (8, 0, 0)
+    kind, flags, stream, body = read_frame(reader)
+    if len(path) > 16384:
+        assert (kind, flags, stream) == (1, 1, 1) and len(body) == 16384
+        k, f, sid, middle = read_frame(reader)
+        assert (k, f, sid, len(middle)) == (9, 0, 1, 16384)
+        k, f, sid, rest = read_frame(reader)
+        assert (k, f, sid) == (9, 4, 1)
+        assert (body + middle + rest).endswith(path.encode())
+        return conn, reader
+    assert (kind, flags, stream) == (1, 5, 1)
+    authority = ("%s:%d" % server.getsockname()).encode()
+    encoded_path = b"\x84" if path == "/" else b"\x44\x09/test?a=1"
+    assert body == b"\x82\x86\x41" + bytes([len(authority)]) + authority + encoded_path
+    return conn, reader
+
+
+@contextmanager
+def client(count, expected, *args, path="/test?a=1"):
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(4)
+        addr = "127.0.0.1:%d" % server.getsockname()[1]
+        cmd = ["./bazel-bin/rthb", "--h2c", addr, path, str(count), *args]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        try:
+            yield server
+            output, _ = proc.communicate(timeout=5)
+            ok, other, errors = expected
+            assert f"requests={count} 2xx={ok} other={other} io_errors={errors}" in output, output
+            assert proc.returncode == int(ok != count)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+settings = frame(4, 0, 0, struct.pack("!HI", 3, 2)) + frame(4, 1, 0)
+ok = frame(1, 5, 1, b"\x88")
+
+# Two workers fill 100 streams each, then receive delayed bursts.
+# Neither worker may stall or lose completions across an idle poll.
+with client(200, (200, 0, 0), "-t", "2", "-p", "100", "2") as server:
+    a, ar = accept(server)
+    b, br = accept(server)
+    with a, ar, b, br:
+        for sock in (a, b):
+            sock.sendall(frame(4, 0, 0, struct.pack("!HI", 3, 100)) + frame(4, 1, 0))
+        for reader in (ar, br):
+            assert read_frame(reader) == (4, 1, 0, b"")
+            for sid in range(3, 200, 2):
+                assert read_frame(reader)[:3] == (1, 5, sid)
+        for start in (1, 51, 101, 151):
+            time.sleep(0.002)
+            burst = b"".join(frame(1, 5, sid, b"\x88") for sid in range(start, start + 50, 2))
+            for sock in (a, b):
+                sock.sendall(burst)
+
+# The static root path leaves :authority at dynamic index 62.
+with client(2, (2, 0, 0), path="/") as server:
+    conn, reader = accept(server, "/")
+    with conn, reader:
+        conn.sendall(settings + ok)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader) == (1, 5, 3, b"\x82\x86\xbe\x84")
+        conn.sendall(frame(1, 5, 3, b"\x88"))
+
+# The path cannot fit in the default HPACK table. Both subsequent
+# blocks must stay literal and split at the frame limit, including a reset.
+long_url = "/" + "x" * 34000
+with client(3, (3, 0, 0), path=long_url) as server:
+    conn, reader = accept(server, long_url)
+    with conn, reader:
+        conn.sendall(settings + ok)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for stream in (3, 5):
+            kind, flags, sid, first = read_frame(reader)
+            assert (kind, flags, sid, len(first)) == (1, 1, stream, 16384)
+            kind, flags, sid, middle = read_frame(reader)
+            assert (kind, flags, sid, len(middle)) == (9, 0, stream, 16384)
+            kind, flags, sid, rest = read_frame(reader)
+            assert (kind, flags, sid) == (9, 4, stream)
+            assert (first + middle + rest).endswith(long_url.encode())
+            if stream == 3:
+                conn.sendall(frame(4, 0, 0, struct.pack("!HI", 1, 0)))
+                assert read_frame(reader) == (4, 1, 0, b"")
+            else:
+                assert first.startswith(b"\x20\x82")
+            conn.sendall(frame(1, 5, stream, b"\x88"))
+
+# The first two dynamic entries are :path and :authority. Shrinking
+# the table forces an update followed by literals, even after reuse.
+with client(4, (4, 0, 0)) as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + ok)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader) == (1, 5, 3, b"\x82\x86\xbf\xbe")
+        # Restoring capacity before the next request cannot undo the reset.
+        conn.sendall(frame(4, 0, 0, struct.pack("!HIHI", 1, 0, 1, 4096)) + frame(1, 5, 3, b"\x88"))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        kind, flags, stream, literal = read_frame(reader)
+        assert (kind, flags, stream) == (1, 5, 5)
+        assert literal.startswith(b"\x20\x82\x86\x41") and literal.endswith(b"/test?a=1")
+        conn.sendall(frame(1, 5, 5, b"\x88"))
+        assert read_frame(reader) == (1, 5, 7, literal[1:])
+        conn.sendall(frame(1, 5, 7, b"\x88"))
+
+with client(3, (2, 1, 0), "-p", "8") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        # The peer limits the client to two concurrent streams.
+        conn.sendall(settings + frame(6, 0, 0, b"12345678"))
+        replies = [read_frame(reader) for _ in range(3)]
+        assert (4, 1, 0, b"") in replies
+        assert (6, 1, 0, b"12345678") in replies
+        assert [s for k, f, s, b in replies if k == 1] == [3]
+        # Stream 3 completes first. Split a literal 201 across a CONTINUATION.
+        conn.sendall(frame(1, 1, 3, b"\x08\x03" + b"2") + frame(9, 4, 3, b"01")[:4])
+        time.sleep(0.005)
+        conn.sendall(frame(9, 4, 3, b"01")[4:])
+        assert read_frame(reader)[:3] == (1, 5, 5)
+        # Informational response, Huffman-encoded 200, padded DATA and trailers.
+        conn.sendall(frame(1, 4, 1, b"\x08\x03103") +
+                     frame(1, 4, 1, b"\x08\x82\x10\x01") +
+                     frame(0, 8, 1, b"\x01ok\x00") +
+                     frame(1, 5, 5, b"\x8d") + frame(1, 5, 1))
+
+# Keep stream 1 live while 3,5,... finish. The new IDs
+# reuse the position predicted for the slow stream.
+with client(33, (31, 1, 1), "-p", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(1, 4, 1, b"\x8d"))
+        assert read_frame(reader)[:3] == (4, 1, 0)
+        for stream in range(3, 65, 2):
+            assert read_frame(reader)[:3] == (1, 5, stream)
+            conn.sendall(frame(1, 5, stream, b"\x88"))
+        assert read_frame(reader)[:3] == (1, 5, 65)
+        # 65 and 1 have the same hint. Retiring 1 also moves 65 into its slot.
+        conn.sendall(frame(0, 1, 1, b"done") + frame(3, 0, 65, struct.pack("!I", 8)))
+
+with client(3, (2, 0, 1), "--parallel", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings)
+        assert read_frame(reader)[:3] == (4, 1, 0)
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        conn.sendall(frame(7, 0, 0, struct.pack("!II", 1, 0)) + ok)
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + ok)
+
+with client(2, (1, 0, 1)) as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(3, 0, 1, struct.pack("!I", 7)))
+        assert read_frame(reader)[:3] == (4, 1, 0)
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        conn.sendall(frame(1, 5, 3, b"\x89"))
+
+with client(2, (2, 0, 0), "--disable-keep-alive") as server:
+    for _ in range(2):
+        conn, reader = accept(server)
+        with conn, reader:
+            conn.sendall(settings + ok)
+
+for bad in (settings + frame(1, 5, 1, b"\x88" * 16385),
+            settings + frame(1, 13, 1, b""),
+            settings + frame(1, 13, 1, b"\x02\x88"),
+            settings + frame(1, 5, 1, b"\x88")[:-1],
+            b"HTTP/1.1 200 OK\r\n\r\n", settings + frame(1, 4, 1, b"\x88"),
+            settings + frame(1, 5, 1, b"\x08\x03XYZ")):
+    with client(1, (0, 0, 1)) as server:
+        conn, reader = accept(server)
+        with conn, reader:
+            conn.sendall(bad)
+
+for args in (["-p", "2"], ["--h2c", "-p", "0"],
+             ["--h2c", "--disable-keep-alive", "-p", "2"]):
+    proc = subprocess.run(["./bazel-bin/rthb", *args, "127.0.0.1:1", "/", "1"],
+                          capture_output=True, timeout=3)
+    assert proc.returncode == 2, proc
+
+print("h2c tests passed")

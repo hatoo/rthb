@@ -1,0 +1,163 @@
+"""Run from the project root after building //:rthb."""
+
+import select
+import socketserver
+import subprocess
+import threading
+import time
+
+
+class Server(socketserver.ThreadingTCPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        path = self.rfile.readline().split()[1]
+        headers = []
+        while line := self.rfile.readline():
+            if line == b"\r\n":
+                break
+            headers.append(line.lower().strip())
+        if path in (b"/reuse", b"/disable", b"/close", b"/short", b"/bad"):
+            self.persist(path, headers)
+            return
+        if path == b"/large":
+            # Cross the per-turn byte budget and reuse the connection at EOF of the body.
+            size = 512 * 1024 + 17
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size)
+            self.wfile.write(b"x" * size)
+            assert self.rfile.readline().startswith(b"GET /large ")
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            return
+        if path == b"/serial":
+            # Split the CRLF and hold back the last body byte. A new GET must wait.
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r")
+            time.sleep(0.005)
+            self.wfile.write(b"\n\r\nO")
+            assert not select.select([self.connection], [], [], 0.03)[0]
+            self.wfile.write(b"K")
+            assert self.rfile.readline().startswith(b"GET /serial ")
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            return
+        if path == b"/batch":
+            with lock:
+                server.connections += 1
+            while True:
+                with lock:
+                    server.received += 1
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                if not self.rfile.readline():
+                    return
+                while self.rfile.readline() not in (b"\r\n", b""):
+                    pass
+        if path == b"/stall":
+            time.sleep(6)
+            return
+        if path == b"/mixed":
+            with lock:
+                server.requests += 1
+                index = server.requests
+                server.active += 1
+                server.peak = max(server.peak, server.active)
+            if index <= 4:
+                first_batch.wait(timeout=3)
+            self.wfile.write(b"HTTP/1.1 ")
+            time.sleep(0.01)
+            with lock:
+                server.active -= 1
+            if index % 3 == 0:
+                return  # EOF before the status is complete
+            code = b"200 OK" if index % 3 == 1 else b"404 Not Found"
+            self.wfile.write(b"%s\r\nConnection: close\r\n\r\n" % code + b"x" * 40000)
+        else:
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+
+
+    def persist(self, path, headers):
+        with lock:
+            server.connections += 1
+        mode = b"close" if path == b"/disable" else b"keep-alive"
+        assert b"connection: " + mode in headers
+        i = 0
+        while True:
+            i += 1
+            if path == b"/short":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nabc")
+                return
+            if path == b"/bad":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n")
+                return
+            if path == b"/disable" or (path == b"/close" and i == 2):
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 0\r\n\r\n")
+                return
+            if i % 3 == 1:
+                self.wfile.write(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\ncontent-len")
+                time.sleep(0.002)
+                self.wfile.write(b"gth: 40000\r\n\r\n" + b"x" * 40000)
+            elif i % 3 == 2:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\nA;id=1\r\nabc")
+                time.sleep(0.002)
+                self.wfile.write(b"defghij\r\n2\r\nok\r\n0\r\nX-Test: yes\r\n\r\n")
+            else:
+                self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            if not self.rfile.readline():
+                return
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+
+
+def check(path, count, concurrency, rc, expected, connections=None, options=()):
+    server.connections = 0
+    args = ["./bazel-bin/rthb", *options, address, path, str(count)]
+    if concurrency is not None:
+        args.append(str(concurrency))
+    if path == "/disable":
+        args.insert(1, "--disable-keep-alive")
+    result = subprocess.run(args, capture_output=True, text=True, timeout=12)
+    if connections is not None:
+        assert server.connections == connections, (server.connections, result)
+    assert result.returncode == rc and expected in result.stdout + result.stderr, result
+
+
+lock = threading.Lock()
+first_batch = threading.Barrier(4)
+with Server(("127.0.0.1", 0), Handler) as server:
+    address = "127.0.0.1:%d" % server.server_address[1]
+    server.requests = server.active = server.peak = 0
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    check("/", 3, None, 0, "requests=3 2xx=3 other=0 io_errors=0")
+    check("/", 1, 0, 2, "Usage")
+    check("/mixed", 30, 4, 1, "requests=30 2xx=10 other=10 io_errors=10")
+    assert server.peak == 4 and server.requests == 30
+    check("/", 150, 80, 0, "requests=150 2xx=150 other=0 io_errors=0")
+    check("/reuse", 9, None, 0, "2xx=9 other=0 io_errors=0", 1)
+    check("/reuse", 30, 4, 0, "2xx=30 other=0 io_errors=0", 4)
+    check("/disable", 5, 1, 0, "2xx=5 other=0 io_errors=0", 5)
+    check("/close", 6, 1, 0, "2xx=6 other=0 io_errors=0", 3)
+    check("/short", 2, 1, 1, "io_errors=2", 2)
+    check("/bad", 2, 1, 1, "io_errors=2", 2)
+    check("/reuse", 31, 7, 0, "requests=31 2xx=31 other=0 io_errors=0", 7, ("-t", "3"))
+    check("/reuse", 13, None, 0, "2xx=13 other=0 io_errors=0", 4, ("--threads", "4"))
+    check("/reuse", 7, 2, 0, "2xx=7 other=0 io_errors=0", 2, ("-t", "8"))
+    check("/reuse", 2, 9, 0, "2xx=2 other=0 io_errors=0", 2, ("-t", "4"))
+    check("/disable", 17, 5, 0, "2xx=17 other=0 io_errors=0", 17, ("-t", "3"))
+    check("/", 1, 1, 2, "Usage", options=("-t", "0"))
+    check("/", 1, 1, 2, "Usage", options=("--threads", "bad"))
+    server.requests = server.active = server.peak = 0
+    check("/mixed", 30, 4, 1, "requests=30 2xx=10 other=10 io_errors=10", options=("-t", "3"))
+    assert server.peak == 4 and server.requests == 30
+    check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
+    check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
+    server.received = 0
+    check("/batch", 6301, 7, 0, "2xx=6301 other=0 io_errors=0", 7, ("-t", "3"))
+    assert server.received == 6301
+    check("/stall", 2, 2, 1, "io_errors=2")
+    server.shutdown()
+check("/", 5, 2, 1, "io_errors=5")
+print("rthb smoke tests passed")

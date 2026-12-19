@@ -1,0 +1,235 @@
+// Only retain the current line. Consume response bodies directly from the read buffer.
+#[derive(Clone, Copy)]
+enum Phase {
+    Status,
+    Headers,
+    Fixed,
+    UntilClose,
+    ChunkSize,
+    ChunkData,
+    ChunkEnd,
+    Trailers,
+    Done,
+}
+
+pub struct Response {
+    phase: Phase,
+    line: Vec<u8>,
+    code: u32,
+    remaining: usize,
+    has_length: bool,
+    transfer: bool,
+    chunked: bool,
+    http11: bool,
+    keep: bool,
+    close: bool,
+}
+
+fn trim(mut bytes: &[u8]) -> &[u8] {
+    while !bytes.is_empty() && (bytes[0] == b' ' || bytes[0] == b'\t') {
+        bytes = &bytes[1..];
+    }
+    while !bytes.is_empty() {
+        let last = bytes[bytes.len() - 1];
+        if last != b' ' && last != b'\t' {
+            break;
+        }
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn number(bytes: &[u8], radix: usize) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        if digit as usize >= radix {
+            return None;
+        }
+        value = value.checked_mul(radix)?.checked_add(digit as usize)?;
+    }
+    Some(value)
+}
+
+impl Response {
+    pub fn new() -> Response {
+        Response {
+            phase: Phase::Status, line: Vec::new(), code: 0, remaining: 0,
+            has_length: false, transfer: false, chunked: false,
+            http11: false, keep: false, close: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let mut line = std::mem::take(&mut self.line);
+        line.clear();
+        *self = Response::new();
+        self.line = line;
+    }
+
+    pub fn reusable(&self) -> bool {
+        !self.close && (self.http11 || self.keep)
+    }
+
+    fn header(&mut self, line: &[u8]) -> Option<()> {
+        let colon = line.iter().position(|&b| b == b':')?;
+        let name = &line[..colon];
+        if name.is_empty() || trim(name).len() != name.len() {
+            return None;
+        }
+        let value = trim(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let length = number(value, 10)?;
+            if self.has_length && self.remaining != length {
+                return None;
+            }
+            self.has_length = true;
+            self.remaining = length;
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            for token in value.split(|&b| b == b',') {
+                if trim(token).eq_ignore_ascii_case(b"close") {
+                    self.close = true;
+                }
+                if trim(token).eq_ignore_ascii_case(b"keep-alive") {
+                    self.keep = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            self.transfer = true;
+            for token in value.split(|&b| b == b',') {
+                if self.chunked || trim(token).is_empty() {
+                    return None;
+                }
+                self.chunked = trim(token).eq_ignore_ascii_case(b"chunked");
+            }
+        }
+        Some(())
+    }
+
+    fn next_line(&mut self, line: &[u8]) -> Option<()> {
+        match self.phase {
+            Phase::Status => {
+                self.http11 = line.starts_with(b"HTTP/1.1 ");
+                if !self.http11 && !line.starts_with(b"HTTP/1.0 ") {
+                    return None;
+                }
+                if line.len() < 12 || (line.len() > 12 && line[12] != b' ') {
+                    return None;
+                }
+                self.code = number(&line[9..12], 10)? as u32;
+                if self.code < 100 || self.code == 101 {
+                    return None;
+                }
+                self.phase = Phase::Headers;
+            }
+            Phase::Headers => {
+                if !line.is_empty() {
+                    return self.header(line);
+                }
+                if self.transfer && self.has_length {
+                    return None;
+                }
+                if self.code < 200 {
+                    self.reset();
+                } else if self.code == 204 || self.code == 304 {
+                    self.phase = Phase::Done;
+                } else if self.chunked {
+                    self.phase = Phase::ChunkSize;
+                } else if self.has_length {
+                    self.phase = if self.remaining == 0 { Phase::Done } else { Phase::Fixed };
+                } else {
+                    self.close = true;
+                    self.phase = Phase::UntilClose;
+                }
+            }
+            Phase::ChunkSize => {
+                let size = line.split(|&b| b == b';').next()?;
+                self.remaining = number(trim(size), 16)?;
+                self.phase = if self.remaining == 0 { Phase::Trailers } else { Phase::ChunkData };
+            }
+            Phase::ChunkEnd => {
+                if !line.is_empty() {
+                    return None;
+                }
+                self.phase = Phase::ChunkSize;
+            }
+            Phase::Trailers => {
+                if line.is_empty() {
+                    self.phase = Phase::Done;
+                } else if !line.contains(&b':') {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    // None means malformed or truncated. Some(None) means more bytes are needed.
+    pub fn read(&mut self, bytes: &[u8]) -> Option<Option<bool>> {
+        let mut pos = 0;
+        if bytes.is_empty() {
+            match self.phase {
+                Phase::UntilClose => self.phase = Phase::Done,
+                _ => return None,
+            }
+        }
+        while pos < bytes.len() {
+            match self.phase {
+                Phase::UntilClose => return Some(None),
+                Phase::Done => return None,
+                Phase::Fixed | Phase::ChunkData => {
+                    let n = self.remaining.min(bytes.len() - pos);
+                    self.remaining -= n;
+                    pos += n;
+                    if self.remaining == 0 {
+                        self.phase = if self.chunked { Phase::ChunkEnd } else { Phase::Done };
+                    }
+                }
+                _ => {
+                    // Borrow complete lines, buffering only across read boundaries.
+                    let start = pos;
+                    while pos < bytes.len() && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                    let part = &bytes[start..pos];
+                    if self.line.len() + part.len() > 65536 {
+                        return None;
+                    }
+                    if pos == bytes.len() {
+                        self.line.extend_from_slice(part);
+                        return Some(None);
+                    }
+                    pos += 1;
+                    if self.line.is_empty() {
+                        if part.is_empty() || part[part.len() - 1] != b'\r' {
+                            return None;
+                        }
+                        self.next_line(&part[..part.len() - 1])?;
+                    } else {
+                        self.line.extend_from_slice(part);
+                        if self.line.pop() != Some(b'\r') {
+                            return None;
+                        }
+                        let mut line = std::mem::take(&mut self.line);
+                        self.next_line(&line)?;
+                        line.clear();
+                        self.line = line;
+                    }
+                }
+            }
+        }
+        match self.phase {
+            Phase::Done => Some(Some(self.code >= 200 && self.code < 300)),
+            _ => Some(None),
+        }
+    }
+}

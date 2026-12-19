@@ -1,0 +1,387 @@
+// Cleartext HTTP/2 with prior knowledge (RFC 9113 section 3.3).
+mod frames;
+mod encode;
+
+use crate::{epoll, hpack, Client, Counts, Worker};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Instant;
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const PRIORITY: u8 = 2;
+const RST_STREAM: u8 = 3;
+const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
+const PING: u8 = 6;
+const GOAWAY: u8 = 7;
+const WINDOW_UPDATE: u8 = 8;
+const CONTINUATION: u8 = 9;
+const END_STREAM: u8 = 1;
+const END_HEADERS: u8 = 4;
+const ACK: u8 = 1;
+const WINDOW: u32 = 16 * 1024 * 1024;
+const MAX_FRAME: usize = 16384;
+
+fn word(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn update(out: &mut Vec<u8>, id: u32, increment: u32) {
+    frame(out, WINDOW_UPDATE, 0, id, &increment.to_be_bytes());
+}
+
+struct Stream {
+    id: u32,
+    code: u32,
+    consumed: u32,
+}
+
+struct Session {
+    streams: Vec<Stream>,
+    // Low bits of the stream sequence number predict a dense vector position.
+    // Hints can collide, and GOAWAY can invalidate them all.
+    hints: Vec<usize>,
+    next: u32,
+    peer_limit: u32,
+    settings: bool,
+    indexed: bool,
+    root: bool,
+    reset_table: bool,
+    draining: bool,
+    consumed: u32,
+    continuation: u32,
+    end_stream: bool,
+    headers: Vec<u8>,
+    partial: Vec<u8>,
+    out: Vec<u8>,
+    sent: usize,
+}
+
+impl Session {
+    fn new(request: &[u8]) -> Session {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        // HEADER_TABLE_SIZE=0, ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=16 MiB.
+        frame(&mut out, SETTINGS, 0, 0, &[
+            0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0,
+        ]);
+        update(&mut out, 0, WINDOW - 65535);
+        let mut session = Session {
+            streams: Vec::new(), hints: Vec::new(), next: 1, peer_limit: u32::MAX,
+            // Two HPACK entries cost 32 bytes each plus the field names
+            // (10 + 5) and values. Encoded length bounds the values.
+            // Paths are ASCII, so only the static :path / ends in 0x84.
+            root: request.last() == Some(&0x84),
+            indexed: encode::fits(request.len()), reset_table: false,
+            settings: false, draining: false, consumed: 0,
+            continuation: 0, end_stream: false, headers: Vec::new(),
+            partial: Vec::new(), out, sent: 0,
+        };
+        session.open(request);
+        session
+    }
+
+    fn remove(&mut self, index: usize) -> Stream {
+        let removed = self.streams.swap_remove(index);
+        if index < self.streams.len() {
+            let moved = self.streams[index].id;
+            frames::remember(&mut self.hints, moved, index);
+        }
+        removed
+    }
+
+    fn open(&mut self, request: &[u8]) {
+        let id = self.next;
+        self.next += 2;
+        frames::remember(&mut self.hints, id, self.streams.len());
+        self.streams.push(Stream { id, code: 0, consumed: 0 });
+        if id != 1 && self.indexed {
+            let [a, b, c, d] = id.to_be_bytes();
+            self.out.extend_from_slice(&encode::indexed(a, b, c, d, self.root));
+            return;
+        }
+        encode::literal(&mut self.out, id, request, self.reset_table);
+        self.reset_table = false;
+    }
+
+    fn settings(&mut self, flags: u8, body: &[u8]) -> Option<()> {
+        if flags & ACK != 0 {
+            if !body.is_empty() || !self.settings {
+                return None;
+            }
+            return Some(());
+        }
+        if body.len() % 6 != 0 {
+            return None;
+        }
+        for entry in body.chunks_exact(6) {
+            let value = word(&entry[2..]);
+            match u16::from_be_bytes([entry[0], entry[1]]) {
+                1 => {
+                    let (indexed, reset) = encode::resize(self.indexed, self.reset_table, value);
+                    self.indexed = indexed;
+                    self.reset_table = reset;
+                },
+                3 => self.peer_limit = value,
+                4 => if value > 0x7fff_ffff { return None; },
+                5 => if value < 16384 || value > 16777215 { return None; },
+                _ => {}
+            }
+        }
+        self.settings = true;
+        frame(&mut self.out, SETTINGS, ACK, 0, &[]);
+        Some(())
+    }
+
+    fn receive(&mut self, kind: u8, flags: u8, id: u32, body: &[u8], counts: &mut Counts) -> Option<()> {
+        if !self.settings && kind != SETTINGS {
+            return None;
+        }
+        if self.continuation != 0 && (kind != CONTINUATION || id != self.continuation) {
+            return None;
+        }
+        match kind {
+            SETTINGS => {
+                if id != 0 { return None; }
+                return self.settings(flags, body);
+            }
+            PING => {
+                if id != 0 || body.len() != 8 { return None; }
+                if flags & ACK == 0 {
+                    frame(&mut self.out, PING, ACK, 0, body);
+                }
+                return Some(());
+            }
+            GOAWAY => {
+                if id != 0 || body.len() < 8 { return None; }
+                self.draining = true;
+                let last = word(body) & 0x7fff_ffff;
+                let old = self.streams.len();
+                self.streams.retain(|s| s.id <= last);
+                counts.errors += (old - self.streams.len()) as u32;
+                return Some(());
+            }
+            WINDOW_UPDATE => {
+                // GET has no DATA frames, so no outbound flow-control credit is needed.
+                if body.len() != 4 || word(body) & 0x7fff_ffff == 0 { return None; }
+                return Some(());
+            }
+            PRIORITY => {
+                if id == 0 || body.len() != 5 { return None; }
+                return Some(());
+            }
+            PUSH_PROMISE => return None,
+            DATA | HEADERS | CONTINUATION | RST_STREAM => {}
+            _ => return Some(()),
+        }
+        if id == 0 || id & 1 == 0 || id >= self.next { return None; }
+        if kind == RST_STREAM {
+            if body.len() != 4 { return None; }
+            if let Some(i) = frames::locate(&self.streams, id, &self.hints) {
+                self.remove(i);
+                counts.errors += 1;
+            }
+            return Some(());
+        }
+        let (i, stream) = frames::stream_mut(&mut self.streams, id, &self.hints)?;
+        let mut payload = body;
+        if kind != CONTINUATION && flags & 8 != 0 {
+            payload = frames::unpad(body)?;
+        }
+        let mut end = flags & END_STREAM != 0;
+        if kind == DATA {
+            if stream.code == 0 { return None; }
+            self.consumed += body.len() as u32;
+            if self.consumed >= WINDOW / 2 {
+                update(&mut self.out, 0, self.consumed);
+                self.consumed = 0;
+            }
+            stream.consumed += body.len() as u32;
+            if !end && stream.consumed >= WINDOW / 2 {
+                update(&mut self.out, id, stream.consumed);
+                stream.consumed = 0;
+            }
+        } else {
+            if kind == HEADERS {
+                if flags & 32 != 0 {
+                    payload = payload.get(5..)?;
+                }
+                self.end_stream = end;
+                self.headers.clear();
+            } else if self.continuation == 0 {
+                return None;
+            }
+            if self.headers.len() + payload.len() > 65536 { return None; }
+            if flags & END_HEADERS == 0 {
+                self.headers.extend_from_slice(payload);
+                self.continuation = id;
+                return Some(());
+            }
+            // Only fragmented header blocks need a per-connection copy.
+            let block = if kind == CONTINUATION {
+                self.headers.extend_from_slice(payload);
+                self.headers.as_slice()
+            } else {
+                payload
+            };
+            self.continuation = 0;
+            end = self.end_stream;
+            if stream.code == 0 {
+                let code = hpack::status(block)?;
+                if code < 200 {
+                    if end { return None; }
+                    return Some(());
+                }
+                stream.code = code;
+            } else if !end {
+                return None; // Trailing headers must finish the stream.
+            }
+        }
+        if end {
+            let stream = self.remove(i);
+            if stream.code < 300 {
+                counts.success += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn read(&mut self, bytes: &[u8], counts: &mut Counts) -> Option<()> {
+        if self.partial.is_empty() {
+            let used = frames::parse(self, bytes, counts)?;
+            self.partial.extend_from_slice(&bytes[used..]);
+        } else {
+            let mut data = std::mem::take(&mut self.partial);
+            data.extend_from_slice(bytes);
+            let used = frames::parse(self, &data, counts)?;
+            data.copy_within(used.., 0);
+            data.truncate(data.len() - used);
+            self.partial = data;
+        }
+        Some(())
+    }
+}
+
+pub struct Connection {
+    stream: TcpStream,
+    session: Session,
+    connecting: bool,
+    writing: bool,
+    progress: Instant,
+}
+
+impl Connection {
+    fn start(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
+        let stream = epoll::connect(addr)?;
+        if !epoll::watch(ep, &stream, slot, epoll::Interest::Connect) {
+            return None;
+        }
+        Some(Connection {
+            stream, session: Session::new(request), connecting: true, writing: true,
+            progress: Instant::now(),
+        })
+    }
+
+    fn ready(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> Option<()> {
+        let now = worker.now;
+        let connecting = self.connecting;
+        if connecting {
+            if self.stream.take_error().ok()?.is_some() { return None; }
+            self.connecting = false;
+        }
+        let h2 = &mut self.session;
+        if readable {
+            match self.stream.read(&mut worker.buf) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    self.progress = now;
+                    h2.read(&worker.buf[..n], &mut worker.counts)?;
+                }
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
+                    _ => return None,
+                }
+            }
+        }
+        // Start one stream with the preface, then respect the server's SETTINGS.
+        if h2.settings && keep && !h2.draining && h2.continuation == 0 {
+            let limit = worker.budget.pool.parallel.min(h2.peer_limit) as usize;
+            if limit > 1 && h2.hints.is_empty() {
+                // Bound metadata even if both limits are very large. Stream 1
+                // was opened before SETTINGS and is already at position zero.
+                let size = limit.min(1024).next_power_of_two();
+                h2.hints.resize(size, 0);
+            }
+            while h2.streams.len() < limit && h2.next <= 0x7fff_ffff
+                && h2.out.len() < 65536 && worker.budget.take() {
+                h2.open(worker.request);
+            }
+        }
+        if h2.streams.is_empty() || h2.out.len() > 1024 * 1024 {
+            return None;
+        }
+        if h2.sent < h2.out.len() {
+            match self.stream.write(&h2.out[h2.sent..]) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    h2.sent += n;
+                    self.progress = now;
+                    if h2.sent == h2.out.len() {
+                        h2.out.clear();
+                        h2.sent = 0;
+                    } else if h2.sent >= 65536 {
+                        h2.out.copy_within(h2.sent.., 0);
+                        h2.out.truncate(h2.out.len() - h2.sent);
+                        h2.sent = 0;
+                    }
+                }
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
+                    _ => return None,
+                }
+            }
+        }
+        let writing = !h2.out.is_empty();
+        if self.writing != writing || connecting {
+            let interest = if writing { epoll::Interest::Both } else { epoll::Interest::Read };
+            if !epoll::watch(worker.ep, &self.stream, slot, interest) { return None; }
+            self.writing = writing;
+        }
+        Some(())
+    }
+}
+
+impl Client for Connection {
+    fn start(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
+        Connection::start(ep, slot, addr, request)
+    }
+
+    fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool {
+        if self.ready(worker, slot, readable, keep).is_some() {
+            return true;
+        }
+        worker.counts.errors += self.session.streams.len() as u32;
+        false
+    }
+
+    fn extra_streams(&self) -> usize {
+        self.session.streams.len().saturating_sub(1)
+    }
+
+    fn timeout(&self, now: Instant) -> u32 {
+        if now.duration_since(self.progress).as_secs() >= 5 {
+            self.session.streams.len() as u32
+        } else {
+            0
+        }
+    }
+}

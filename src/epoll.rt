@@ -1,0 +1,112 @@
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::linux;
+
+const CLOEXEC: u32 = 0x80000;
+const STREAM_NONBLOCK: u32 = 0x80801;
+const EINPROGRESS: isize = -115;
+const EPOLLIN: u8 = 1;
+const EPOLLOUT: u8 = 4;
+
+pub fn create() -> Option<OwnedFd> {
+    let fd = linux::epoll_create1(CLOEXEC);
+    if fd < 0 {
+        return None;
+    }
+    // epoll_create1 returned a fresh descriptor owned by this instance.
+    Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+pub fn connect(addr: SocketAddr) -> Option<TcpStream> {
+    let fd = if addr.is_ipv4() {
+        linux::socket(2, STREAM_NONBLOCK, 0)
+    } else {
+        linux::socket(10, STREAM_NONBLOCK, 0)
+    };
+    if fd < 0 {
+        return None;
+    }
+    // Transfer sole ownership immediately, including on connect failure.
+    let stream = unsafe { TcpStream::from_raw_fd(fd as i32) };
+    let port = addr.port().to_be_bytes();
+    let rc = match addr {
+        SocketAddr::V4(v4) => {
+            let mut raw = [0u8; 16];
+            raw[0] = 2;
+            raw[2..4].copy_from_slice(&port);
+            raw[4..8].copy_from_slice(&v4.ip().octets());
+            linux::connect(fd as u32, Some(&raw), 16)
+        }
+        SocketAddr::V6(v6) => {
+            let mut raw = [0u8; 28];
+            raw[0] = 10;
+            raw[2..4].copy_from_slice(&port);
+            raw[4..8].copy_from_slice(&v6.flowinfo().to_be_bytes());
+            raw[8..24].copy_from_slice(&v6.ip().octets());
+            raw[24..28].copy_from_slice(&v6.scope_id().to_le_bytes());
+            linux::connect(fd as u32, Some(&raw), 28)
+        }
+    };
+    if rc == 0 || rc == EINPROGRESS { Some(stream) } else { None }
+}
+
+// On x86_64 Linux epoll_event is packed: u32 events followed by u64 data.
+pub enum Interest {
+    Connect,
+    Write,
+    Both,
+    Read,
+}
+
+pub fn watch(ep: u32, stream: &TcpStream, slot: u32, interest: Interest) -> bool {
+    let fd = stream.as_raw_fd() as u32;
+    let [a, b, c, d] = slot.to_le_bytes();
+    let mask = match interest { Interest::Read => EPOLLIN, Interest::Both => EPOLLIN | EPOLLOUT, _ => EPOLLOUT };
+    // EPOLLRDHUP (0x2000) reports a peer FIN alongside the final response.
+    let event = [mask, 0x20, 0, 0, a, b, c, d, 0, 0, 0, 0];
+    if let Interest::Connect = interest {
+        linux::epoll_ctl_add(ep, 1, fd, Some(&event)) == 0
+    } else {
+        linux::epoll_ctl_mod(ep, 3, fd, Some(&event)) == 0
+    }
+}
+
+const EVENT_SIZE: usize = 12;
+const BATCH: usize = 64;
+const EINTR: isize = -4;
+
+pub struct Events {
+    bytes: [u8; EVENT_SIZE * BATCH],
+}
+
+impl Events {
+    pub fn new() -> Events {
+        Events { bytes: [0; EVENT_SIZE * BATCH] }
+    }
+
+    pub fn wait(&mut self, ep: u32, timeout: u32) -> Result<usize, isize> {
+        let n = linux::epoll_wait(ep, &mut self.bytes, BATCH as u32, timeout);
+        if n == EINTR {
+            Ok(0)
+        } else if n < 0 {
+            Err(n)
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    pub fn readable(&self, index: usize) -> bool {
+        self.bytes[index * EVENT_SIZE] & EPOLLIN != 0 || self.closed(index)
+    }
+
+    pub fn closed(&self, index: usize) -> bool {
+        let offset = index * EVENT_SIZE;
+        self.bytes[offset] & 0x18 != 0 || self.bytes[offset + 1] & 0x20 != 0
+    }
+
+    pub fn slot(&self, index: usize) -> u32 {
+        let p = index * EVENT_SIZE + 4;
+        let b = &self.bytes;
+        u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
+    }
+}
