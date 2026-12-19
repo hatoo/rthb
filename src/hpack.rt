@@ -15,10 +15,10 @@ fn string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-pub fn request(authority: &str, path: &str) -> Vec<u8> {
+pub fn request(authority: &str, path: &str, tls: bool) -> Vec<u8> {
     // Insert :authority then :path. On subsequent requests their indices
     // are 63 and 62 if both fit and the peer has not reduced its table.
-    let mut out = vec![0x82, 0x86, 0x41];
+    let mut out = vec![0x82, if tls { 0x87 } else { 0x86 }, 0x41];
     string(&mut out, authority.as_bytes());
     // The static table already contains :path / at index 4.
     if path == "/" {

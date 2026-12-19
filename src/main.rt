@@ -2,13 +2,15 @@
 #![targets("x86_64-linux")]
 
 mod epoll;
+mod tls;
 mod schedule;
 mod http;
 mod hpack;
 mod h2;
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use crate::tls::Transport;
 use std::os::fd::AsRawFd;
 use std::sync::{Barrier, OnceLock};
 use std::sync::atomic::AtomicUsize;
@@ -16,9 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn usage() -> ! {
-    eprintln!("Usage: rthb [-t THREADS] [--h2c [-p STREAMS]] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]");
-    eprintln!("       rthb [-t THREADS] [--h2c [-p STREAMS]] [--disable-keep-alive] -d DURATION IP:PORT /path [CONCURRENCY]");
+    eprintln!("Usage: rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]");
+    eprintln!("       rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] -d DURATION IP:PORT /path [CONCURRENCY]");
     eprintln!("  -d, --duration DURATION   positive integer with ms, s (default), m or h");
+    eprintln!("  --tls [--server-name DNS] [--cacert FILE]   HTTPS (use --http2 for h2)");
     std::process::exit(2)
 }
 
@@ -48,7 +51,7 @@ enum Outcome {
 }
 
 struct Connection {
-    stream: TcpStream,
+    stream: Transport,
     sent: usize,
     response: http::Response,
     connecting: bool,
@@ -56,11 +59,8 @@ struct Connection {
 }
 
 impl Connection {
-    fn start(ep: u32, slot: u32, addr: SocketAddr) -> Option<Connection> {
-        let stream = epoll::connect(addr)?;
-        if !epoll::watch(ep, &stream, slot, epoll::Interest::Connect) {
-            return None;
-        }
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr) -> Option<Connection> {
+        let stream = Transport::start(ep, slot, addr, tls)?;
         Some(Connection {
             stream,
             sent: 0,
@@ -72,22 +72,22 @@ impl Connection {
 
     // A reused socket is already watching EPOLLIN. Keep that interest when the
     // entire next request fits in the send buffer, as is usual for a small GET.
-    fn send(&mut self, ep: u32, slot: u32, request: &[u8], reading: bool, now: Instant) -> Outcome {
-        match self.stream.write(&request[self.sent..]) {
+    fn send(&mut self, ep: u32, slot: u32, request: &[u8], now: Instant) -> Outcome {
+        match self.stream.write(ep, slot, &request[self.sent..]) {
             Ok(0) => return Outcome::Error,
             Ok(n) => {
                 self.sent += n;
                 self.last_progress = now;
             }
-            Err(e) => match e.kind() {
+            Err(e) => match e {
                 ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
                 _ => return Outcome::Error,
             }
         }
         let done = self.sent == request.len();
-        if done != reading {
+        if !self.stream.blocked() {
             let interest = if done { epoll::Interest::Read } else { epoll::Interest::Write };
-            if !epoll::watch(ep, &self.stream, slot, interest) {
+            if !self.stream.watch(ep, slot, interest) {
                 return Outcome::Error;
             }
         }
@@ -96,26 +96,33 @@ impl Connection {
 
     fn ready(&mut self, ep: u32, slot: u32, request: &[u8], buf: &mut Vec<u8>, now: Instant) -> Outcome {
         if self.connecting {
-            match self.stream.take_error() {
-                Ok(None) => self.connecting = false,
+            match self.stream.connected(ep, slot) {
+                Some(true) => self.connecting = false,
+                Some(false) => return Outcome::Pending,
                 _ => return Outcome::Error,
             }
         }
         if self.sent < request.len() {
-            return self.send(ep, slot, request, false, now);
+            return self.send(ep, slot, request, now);
         }
-        let n = match self.stream.read(buf) {
-            Ok(n) => n,
-            Err(e) => return retry_or_error(e.kind()),
-        };
-        self.last_progress = now;
-        let result = self.response.read(&buf[..n]);
-        grow_buffer(buf, n);
-        match result {
-            None => Outcome::Error,
-            Some(Some(true)) => Outcome::Success,
-            Some(Some(false)) => Outcome::Other,
-            Some(None) => Outcome::Pending,
+        loop {
+            let n = match self.stream.read(ep, slot, buf) {
+                Ok(n) => n,
+                Err(e) => return retry_or_error(e),
+            };
+            if !self.stream.watch(ep, slot, epoll::Interest::Read) { return Outcome::Error; }
+            self.last_progress = now;
+            let result = self.response.read(&buf[..n]);
+            grow_buffer(buf, n);
+            return match result {
+                None => Outcome::Error,
+                Some(Some(true)) => Outcome::Success,
+                Some(Some(false)) => Outcome::Other,
+                Some(None) => {
+                    if self.stream.pending { continue; }
+                    Outcome::Pending
+                }
+            };
         }
     }
 }
@@ -135,6 +142,7 @@ struct Work {
     batch: usize,
     parallel: u32,
     coalesce: bool,
+    tls: bool,
 }
 
 struct Budget<'a> {
@@ -171,7 +179,7 @@ struct Worker<'a> {
 }
 
 trait Client {
-    fn start(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<Self>;
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Self>;
     // A false result releases the slot after accounting for completed and failed requests.
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool;
     fn timeout(&self, now: Instant) -> u32;
@@ -179,8 +187,8 @@ trait Client {
 }
 
 impl Client for Connection {
-    fn start(ep: u32, slot: u32, addr: SocketAddr, _request: &[u8]) -> Option<Connection> {
-        Connection::start(ep, slot, addr)
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, _request: &[u8]) -> Option<Connection> {
+        Connection::start(ep, slot, tls, addr)
     }
 
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, _readable: bool, keep: bool) -> bool {
@@ -193,10 +201,10 @@ impl Client for Connection {
                 return false;
             }
         }
-        if keep && self.response.reusable() && worker.budget.take() {
+        if keep && !self.stream.pending && self.response.reusable() && worker.budget.take() {
             self.sent = 0;
             self.response.reset();
-            if let Outcome::Pending = self.send(worker.ep, slot, worker.request, true, worker.now) {
+            if let Outcome::Pending = self.send(worker.ep, slot, worker.request, worker.now) {
                 return true;
             }
             worker.counts.errors += 1;
@@ -249,7 +257,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                     slots.len() - 1
                 }
             };
-            slots[id] = C::start(ep, id as u32, addr, worker.request);
+            slots[id] = C::start(ep, id as u32, worker.budget.pool.tls, addr, worker.request);
             if slots[id].is_none() {
                 worker.counts.errors += 1;
                 free.push(id);
@@ -351,7 +359,7 @@ fn poller() -> std::os::fd::OwnedFd {
 }
 
 fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Option<Duration>, limit: u32,
-             keep_alive: bool, workers: u32, parallel: u32) -> (Counts, f64) {
+             keep_alive: bool, workers: u32, parallel: u32, tls: bool) -> (Counts, f64) {
     // Smaller runs use finer-grained reservations to keep workers occupied.
     let batch = schedule::batch_size(count.unwrap_or(limit), limit, workers);
     let pool = Work {
@@ -359,6 +367,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         total: count.map(|n| n as usize),
         batch,
         parallel,
+        tls,
         coalesce: workers > 1 && parallel > 1,
     };
     let work = &pool;
@@ -410,6 +419,10 @@ fn main() {
     let mut keep_alive = true;
     let mut threads = None;
     let mut h2c = false;
+    let mut http2 = false;
+    let mut tls = false;
+    let mut name = None;
+    let mut ca = None;
     let mut parallel = None;
     let mut duration = None;
     let mut input = std::env::args();
@@ -421,7 +434,20 @@ fn main() {
             let value = input.next().unwrap_or_else(|| usage());
             duration = Some(parse_duration(&value).unwrap_or_else(|| usage()));
         } else if arg == "--h2c" || arg == "--http2" {
-            h2c = true;
+            http2 = true;
+            if arg == "--h2c" { h2c = true; }
+        } else if arg == "--tls" {
+            tls = true;
+        } else if arg == "--server-name" {
+            if name.is_some() { usage(); }
+            let value = input.next().unwrap_or_else(|| usage());
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { usage(); }
+            name = Some(value);
+        } else if arg == "--cacert" {
+            if ca.is_some() { usage(); }
+            let value = input.next().unwrap_or_else(|| usage());
+            if value.is_empty() { usage(); }
+            ca = Some(value);
         } else if arg == "-p" || arg == "--parallel" {
             if parallel.is_some() { usage(); }
             let value = input.next().unwrap_or_else(|| usage());
@@ -462,19 +488,31 @@ fn main() {
     if count == Some(0) || limit == 0 || !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) {
         usage();
     }
-    if !h2c && parallel.is_some() || !keep_alive && parallel.unwrap_or(1) > 1 {
+    if !http2 && parallel.is_some() || !keep_alive && parallel.unwrap_or(1) > 1 {
         usage();
     }
-    let streams = if h2c { parallel.unwrap_or(1) } else { 0 };
-    let request = if h2c {
-        hpack::request(&addr.to_string(), path)
+    let streams = if http2 { parallel.unwrap_or(1) } else { 0 };
+    if tls && h2c || !tls && (name.is_some() || ca.is_some()) { usage(); }
+    let authority = match &name {
+        Some(host) => format!("{}:{}", host, addr.port()),
+        None => addr.to_string(),
+    };
+    if tls {
+        let host = name.unwrap_or_else(|| addr.ip().to_string());
+        if !tls::init(&host, ca.as_deref().unwrap_or(""), http2) {
+            eprintln!("TLS initialization failed");
+            std::process::exit(1);
+        }
+    }
+    let request = if http2 {
+        hpack::request(&authority, path, tls)
     } else {
         let connection = if keep_alive { "keep-alive" } else { "close" };
-        format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: {}\r\n\r\n", path, addr, connection).into_bytes()
+        format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: {}\r\n\r\n", path, authority, connection).into_bytes()
     };
     let limit = limit.min(count.unwrap_or(limit));
     let workers = threads.min(limit);
-    let (counts, elapsed) = benchmark(addr, &request, count, duration, limit, keep_alive, workers, streams);
+    let (counts, elapsed) = benchmark(addr, &request, count, duration, limit, keep_alive, workers, streams, tls);
     let total = counts.success + counts.other + counts.errors;
     println!("requests={} 2xx={} other={} io_errors={}", total, counts.success, counts.other, counts.errors);
     println!("elapsed={:.6}s requests/sec={:.2}", elapsed, total as f64 / elapsed);

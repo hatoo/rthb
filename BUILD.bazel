@@ -1,7 +1,25 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+cc_library(
+    name = "tls_c",
+    srcs = ["tls.c"],
+    copts = ["-O3"],
+    linkopts = ["-lssl", "-lcrypto"],
+)
 
 rattle_binary(
     name = "rthb",
+    axioms = [
+        "rthb::tls::ffi::rthb_tls_init",
+        "rthb::tls::ffi::rthb_tls_new",
+        "rthb::tls::ffi::rthb_tls_connect",
+        "rthb::tls::ffi::rthb_tls_read",
+        "rthb::tls::ffi::rthb_tls_write",
+        "rthb::tls::ffi::rthb_tls_free",
+    ],
+    cc_deps = [":tls_c"],
+    foreign_stack = 524288,
     deps = ["@rattle//library/std"],
     o3 = True,
 )

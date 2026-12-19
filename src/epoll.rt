@@ -51,6 +51,7 @@ pub fn connect(addr: SocketAddr) -> Option<TcpStream> {
 }
 
 // On x86_64 Linux epoll_event is packed: u32 events followed by u64 data.
+#[derive(Clone, Copy, PartialEq)]
 pub enum Interest {
     Connect,
     Write,

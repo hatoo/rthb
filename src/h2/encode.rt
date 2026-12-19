@@ -16,16 +16,22 @@ pub(super) fn fits(encoded: usize) -> bool
 
 #[inline]
 #[total]
-pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool) -> [u8; 13]
+pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool, tls: bool) -> [u8; 13]
     ensures static_path {
-        root ≡ true →
+        tls ≡ false → root ≡ true →
         result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 134, 190, 132 ] }
     ensures dynamic_path {
-        root ≡ false →
+        tls ≡ false → root ≡ false →
         result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 134, 191, 190 ] }
+    ensures https_static_path {
+        tls ≡ true → root ≡ true →
+        result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 135, 190, 132 ] }
+    ensures https_dynamic_path {
+        tls ≡ true → root ≡ false →
+        result ≡ [ 0, 0, 4, 1, 5, a, b, c, d, 130, 135, 191, 190 ] }
 {
     let (authority, path) = if root { (0xbe, 0x84) } else { (0xbf, 0xbe) };
-    [0, 0, 4, HEADERS, END_STREAM | END_HEADERS, a, b, c, d, 0x82, 0x86, authority, path]
+    [0, 0, 4, HEADERS, END_STREAM | END_HEADERS, a, b, c, d, 0x82, if tls { 0x87 } else { 0x86 }, authority, path]
 }
 
 #[inline]

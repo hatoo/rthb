@@ -1,0 +1,114 @@
+use crate::epoll::{self, Interest};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+
+mod ffi {
+    unsafe extern "C" {
+        pub(super) safe fn rthb_tls_init(host: &[u8], ca: &[u8], h2: bool) -> bool;
+        pub(super) safe fn rthb_tls_new(fd: i32, slot: u32) -> usize;
+        pub(super) safe fn rthb_tls_connect(handle: usize) -> isize;
+        pub(super) safe fn rthb_tls_read(handle: usize, buf: &mut [u8], pending: &mut bool) -> isize;
+        pub(super) safe fn rthb_tls_write(handle: usize, buf: &[u8]) -> isize;
+        pub(super) safe fn rthb_tls_free(handle: usize, clean: bool);
+    }
+}
+
+pub fn init(name: &str, ca: &str, h2: bool) -> bool {
+    // Called once before spawning workers. C copies the strings.
+    ffi::rthb_tls_init(name.as_bytes(), ca.as_bytes(), h2)
+}
+
+const WANT_READ: isize = -1;
+const WANT_WRITE: isize = -2;
+
+pub struct Transport {
+    tcp: TcpStream,
+    handle: usize,
+    interest: Interest,
+    retry_write: usize,
+    retry_read: bool,
+    // Buffered TLS bytes may have no corresponding socket readiness event.
+    pub pending: bool,
+    failed: bool,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // The handle is unique and the socket is still alive here.
+            ffi::rthb_tls_free(self.handle, !self.failed);
+        }
+    }
+}
+
+impl Transport {
+    pub fn start(ep: u32, slot: u32, addr: SocketAddr, tls: bool) -> Option<Transport> {
+        let tcp = epoll::connect(addr)?;
+        if !epoll::watch(ep, &tcp, slot, Interest::Connect) { return None; }
+        let handle = if tls {
+            let h = ffi::rthb_tls_new(tcp.as_raw_fd(), slot);
+            if h == 0 { return None; }
+            h
+        } else { 0 };
+        Some(Transport { tcp, handle, interest: Interest::Write, retry_write: 0,
+                      retry_read: false, pending: false, failed: false })
+    }
+
+    pub fn watch(&mut self, ep: u32, slot: u32, interest: Interest) -> bool {
+        if self.interest == interest { return true; }
+        self.interest = interest;
+        epoll::watch(ep, &self.tcp, slot, interest)
+    }
+
+    fn wait_for(&mut self, ep: u32, slot: u32, rc: isize) -> bool {
+        match rc {
+            WANT_READ => self.watch(ep, slot, Interest::Read),
+            WANT_WRITE => self.watch(ep, slot, Interest::Write),
+            _ => {
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    pub fn connected(&mut self, ep: u32, slot: u32) -> Option<bool> {
+        if self.tcp.take_error().ok()?.is_some() { return None; }
+        if self.handle == 0 { return Some(true); }
+        let rc = ffi::rthb_tls_connect(self.handle);
+        if rc == 1 { Some(true) }
+        else if self.wait_for(ep, slot, rc) { Some(false) }
+        else { None }
+    }
+
+    pub fn should_read(&self, readable: bool) -> bool {
+        self.retry_read || (readable && self.retry_write == 0)
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.retry_read || self.retry_write != 0
+    }
+
+    pub fn read(&mut self, ep: u32, slot: u32, buf: &mut [u8]) -> Result<usize, ErrorKind> {
+        if self.handle == 0 { return self.tcp.read(buf).map_err(|e| e.kind()); }
+        let rc = ffi::rthb_tls_read(self.handle, buf, &mut self.pending);
+        self.retry_read = rc == WANT_WRITE;
+        if rc >= 0 { Ok(rc as usize) }
+        else if self.wait_for(ep, slot, rc) { Err(ErrorKind::WouldBlock) }
+        else { Err(ErrorKind::Other) }
+    }
+
+    pub fn write(&mut self, ep: u32, slot: u32, buf: &[u8]) -> Result<usize, ErrorKind> {
+        if self.handle == 0 { return self.tcp.write(buf).map_err(|e| e.kind()); }
+        // Retry exactly the same prefix even if HTTP/2 appended more frames.
+        let len = if self.retry_write == 0 { buf.len() } else { self.retry_write };
+        let rc = ffi::rthb_tls_write(self.handle, &buf[..len]);
+        if rc > 0 {
+            self.retry_write = 0;
+            Ok(rc as usize)
+        } else if self.wait_for(ep, slot, rc) {
+            self.retry_write = len;
+            Err(ErrorKind::WouldBlock)
+        } else { Err(ErrorKind::Other) }
+    }
+}

@@ -1,10 +1,11 @@
-// Cleartext HTTP/2 with prior knowledge (RFC 9113 section 3.3).
+// HTTP/2 with prior knowledge or TLS ALPN.
 mod frames;
 mod encode;
 
 use crate::{epoll, hpack, Client, Counts, Worker};
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use crate::tls::Transport;
 use std::time::Instant;
 
 const DATA: u8 = 0;
@@ -65,6 +66,7 @@ struct Session {
     settings: bool,
     indexed: bool,
     root: bool,
+    tls: bool,
     reset_table: bool,
     draining: bool,
     consumed: u32,
@@ -77,7 +79,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(request: &[u8]) -> Session {
+    fn new(request: &[u8], tls: bool) -> Session {
         let mut out = Vec::new();
         out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         // HEADER_TABLE_SIZE=0, ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=16 MiB.
@@ -91,6 +93,7 @@ impl Session {
             // Two HPACK entries cost 32 bytes each plus the field names
             // (10 + 5) and values. Encoded length bounds the values.
             // Paths are ASCII, so only the static :path / ends in 0x84.
+            tls,
             root: request.last() == Some(&0x84),
             indexed: encode::fits(request.len()), reset_table: false,
             settings: false, draining: false, consumed: 0,
@@ -117,7 +120,7 @@ impl Session {
         self.streams.push(Stream { id, code: 0, consumed: 0 });
         if id != 1 && self.indexed {
             let [a, b, c, d] = id.to_be_bytes();
-            self.out.extend_from_slice(&encode::indexed(a, b, c, d, self.root));
+            self.out.extend_from_slice(&encode::indexed(a, b, c, d, self.root, self.tls));
             return;
         }
         encode::literal(&mut self.out, id, request, self.reset_table);
@@ -307,46 +310,46 @@ impl Session {
 }
 
 pub struct Connection {
-    stream: TcpStream,
+    stream: Transport,
     session: Session,
     connecting: bool,
-    writing: bool,
     progress: Instant,
 }
 
 impl Connection {
-    fn start(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
-        let stream = epoll::connect(addr)?;
-        if !epoll::watch(ep, &stream, slot, epoll::Interest::Connect) {
-            return None;
-        }
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
+        let stream = Transport::start(ep, slot, addr, tls)?;
         Some(Connection {
-            stream, session: Session::new(request), connecting: true, writing: true,
+            stream, session: Session::new(request, tls), connecting: true,
             progress: Instant::now(),
         })
     }
 
     fn ready(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> Option<()> {
         let now = worker.now;
-        let connecting = self.connecting;
-        if connecting {
-            if self.stream.take_error().ok()?.is_some() { return None; }
+        if self.connecting {
+            if !self.stream.connected(worker.ep, slot)? { return Some(()); }
             self.connecting = false;
         }
         let h2 = &mut self.session;
-        if readable {
-            match self.stream.read(&mut worker.buf) {
+        // Refill streams once per batch, so several completed responses
+        // can share a single TLS write.
+        let mut read = self.stream.should_read(readable);
+        while read {
+            match self.stream.read(worker.ep, slot, &mut worker.buf) {
                 Ok(0) => return None,
                 Ok(n) => {
                     self.progress = now;
                     h2.read(&worker.buf[..n], &mut worker.counts)?;
                     crate::grow_buffer(&mut worker.buf, n);
                 }
-                Err(e) => match e.kind() {
+                Err(e) => match e {
                     ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
                     _ => return None,
                 }
             }
+            if self.stream.blocked() { return Some(()); }
+            read = self.stream.pending;
         }
         // Start one stream with the preface, then respect the server's SETTINGS.
         if h2.settings && keep && !h2.draining && h2.continuation == 0 {
@@ -366,7 +369,7 @@ impl Connection {
             return None;
         }
         if h2.sent < h2.out.len() {
-            match self.stream.write(&h2.out[h2.sent..]) {
+            match self.stream.write(worker.ep, slot, &h2.out[h2.sent..]) {
                 Ok(0) => return None,
                 Ok(n) => {
                     h2.sent += n;
@@ -380,25 +383,24 @@ impl Connection {
                         h2.sent = 0;
                     }
                 }
-                Err(e) => match e.kind() {
+                Err(e) => match e {
                     ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
                     _ => return None,
                 }
             }
         }
         let writing = !h2.out.is_empty();
-        if self.writing != writing || connecting {
+        if !self.stream.blocked() {
             let interest = if writing { epoll::Interest::Both } else { epoll::Interest::Read };
-            if !epoll::watch(worker.ep, &self.stream, slot, interest) { return None; }
-            self.writing = writing;
+            if !self.stream.watch(worker.ep, slot, interest) { return None; }
         }
         Some(())
     }
 }
 
 impl Client for Connection {
-    fn start(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
-        Connection::start(ep, slot, addr, request)
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
+        Connection::start(ep, slot, tls, addr, request)
     }
 
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool {
