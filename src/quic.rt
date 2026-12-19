@@ -91,6 +91,8 @@ pub(crate) struct Connection {
     consumed: u64,
     credit: u64,
     out: Vec<u8>,
+    datagram: Vec<u8>,
+    ack_bytes: Vec<u8>,
     draining: bool,
     progress: Instant,
 }
@@ -99,7 +101,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         if self.level == 2 {
             // Application CONNECTION_CLOSE, H3_NO_ERROR.
-            let _ = self.send(2, &[0x1d, 0x41, 0, 0]);
+            let _ = self.send(2, &[], &[0x1d, 0x41, 0, 0], false);
         }
         ffi::qt_free(self.slot);
     }
@@ -123,7 +125,8 @@ impl Connection {
             sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
             streams: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
             max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
-            credit: CONNECTION_WINDOW, out: Vec::new(), draining: false,
+            credit: CONNECTION_WINDOW, out: Vec::new(), datagram: Vec::with_capacity(1200),
+            ack_bytes: Vec::new(), draining: false,
             progress: Instant::now(),
         };
         c.handshake(0, &[])?;
@@ -184,7 +187,7 @@ impl Connection {
             self.crypto_sent[level] += n as u64;
             put(&mut frames, n as u64);
             frames.extend_from_slice(&output[..n]);
-            self.transmit(level, frames)?;
+            self.transmit(level, frames, false)?;
         }
         self.level = next as usize;
         if next == 2 {
@@ -194,25 +197,33 @@ impl Connection {
         Some(())
     }
 
-    fn send(&mut self, level: usize, body: &[u8]) -> Option<u64> {
+    fn send(&mut self, level: usize, ack: &[u8], body: &[u8], defer: bool) -> Option<u64> {
         let pn = self.spaces[level].next;
         // Close before the AEAD usage limit rather than wrapping a key phase.
         if pn >= (1 << 23) { return None; }
         self.spaces[level].next += 1;
-        let bytes = packet::seal(self.slot, level, self.phase, pn, &self.dest, &self.local, &self.token, body)?;
-        if self.socket.send(&bytes).ok()? != bytes.len() { return None; }
+        packet::seal(&mut self.datagram, self.slot, level, self.phase, pn,
+                     &self.dest, &self.local, &self.token, ack, body)?;
+        if !defer { self.send_datagram()?; }
         Some(pn)
     }
 
-    fn transmit(&mut self, level: usize, frames: Vec<u8>) -> Option<()> {
-        let mut body = Vec::new();
-        self.spaces[level].acknowledge(&mut body);
-        if body.len() + frames.len() > 1120 && !body.is_empty() {
-            self.send(level, &body)?;
-            body.clear();
+    fn send_datagram(&self) -> Option<()> {
+        if self.socket.send(&self.datagram).ok()? != self.datagram.len() { return None; }
+        Some(())
+    }
+
+    fn transmit(&mut self, level: usize, frames: Vec<u8>, defer: bool) -> Option<()> {
+        // Only the retransmittable frames belong in the loss recovery queue.
+        let mut ack = std::mem::take(&mut self.ack_bytes);
+        ack.clear();
+        self.spaces[level].acknowledge(&mut ack);
+        if ack.len() + frames.len() > 1120 && !ack.is_empty() {
+            self.send(level, &ack, &[], false)?;
+            ack.clear();
         }
-        body.extend_from_slice(&frames);
-        let number = self.send(level, &body)?;
+        let number = self.send(level, &ack, &frames, defer)?;
+        self.ack_bytes = ack;
         if !frames.is_empty() {
             self.sent.push(Sent { level, number, frames, time: Instant::now() });
         }
@@ -228,7 +239,14 @@ impl Connection {
         for i in 0..=count {
             let low = high.checked_sub(r.int()?)?;
             let old = self.sent.len();
-            self.sent.retain(|p| p.level != level || p.number < low || p.number > high);
+            // Recover a frame buffer only once its packet is acknowledged.
+            if old == 1 && self.sent[0].level == level && self.sent[0].number >= low
+                && self.sent[0].number <= high && self.out.is_empty() {
+                self.out = self.sent.pop()?.frames;
+                self.out.clear();
+            } else {
+                self.sent.retain(|p| p.level != level || p.number < low || p.number > high);
+            }
             let acked = old - self.sent.len();
             if acked > 0 {
                 self.pto_ms = 300;
@@ -255,7 +273,7 @@ impl Connection {
             self.threshold = (self.cwnd / 2).max(2);
             self.cwnd = self.threshold;
             self.pto_ms = (self.pto_ms * 2).min(2000);
-            self.transmit(p.level, p.frames)?;
+            self.transmit(p.level, p.frames, false)?;
         }
         Some(())
     }
@@ -283,7 +301,7 @@ impl Connection {
         let stream = &mut self.streams[i];
         if offset + data.len() as u64 > stream.credit { return None; }
         let before = stream.input.offset;
-        stream.input.add(offset, data, fin)?;
+        let status = stream.read(offset, data, fin)?;
         self.consumed += stream.input.offset - before;
         if self.consumed > self.credit { return None; }
         if self.credit - self.consumed < CONNECTION_WINDOW / 2 {
@@ -291,7 +309,7 @@ impl Connection {
             put(&mut self.out, 16);
             put(&mut self.out, self.credit);
         }
-        if let Some(code) = stream.read()? {
+        if let Some(code) = status {
             if code < 300 { counts.success += 1; } else { counts.other += 1; }
             self.streams.swap_remove(i);
         } else if stream.credit - stream.input.offset < WINDOW / 2 {
@@ -391,7 +409,7 @@ impl Connection {
         self.dest = cid.to_vec();
         // The ClientHello must be identical. Never reset the packet number.
         let initial = self.sent.pop()?;
-        self.transmit(0, initial.frames)
+        self.transmit(0, initial.frames, false)
     }
 
     fn receive(&mut self, bytes: &mut [u8], counts: &mut Counts, now: Instant) -> Option<()> {
@@ -458,7 +476,15 @@ impl Connection {
             }
             if self.out.is_empty() { break; }
             let frames = std::mem::take(&mut self.out);
-            self.transmit(2, frames)?;
+            // A completed single-stream request is the last datagram this
+            // connection can produce in this turn. Flush after the batch.
+            let defer = worker.defer && self.confirmed && worker.budget.pool.parallel == 1
+                && self.partial == 0 && !self.streams.is_empty();
+            self.transmit(2, frames, defer)?;
+            if defer {
+                worker.sends.push(self.slot);
+                break;
+            }
         }
         // MAX_STREAMS can arrive after the last response FIN. Hold one
         // request ticket while waiting for credit instead of reconnecting.
@@ -475,7 +501,15 @@ impl Connection {
     fn ready(&mut self, worker: &mut Worker<'_>, keep: bool) -> Option<()> {
         for _ in 0..16 {
             match self.socket.recv(&mut worker.buf) {
-                Ok(n) => self.receive(&mut worker.buf[..n], &mut worker.counts, worker.now)?,
+                Ok(n) => {
+                    self.receive(&mut worker.buf[..n], &mut worker.counts, worker.now)?;
+                    // Level-triggered epoll will report any queued datagrams.
+                    // Once the only response is complete, refill immediately
+                    // instead of probing the empty UDP receive queue.
+                    if worker.budget.pool.parallel == 1 && self.streams.is_empty() && self.next != 0 {
+                        break;
+                    }
+                }
                 Err(e) => match e.kind() {
                     ErrorKind::WouldBlock | ErrorKind::Interrupted => break,
                     _ => return None,
@@ -485,7 +519,7 @@ impl Connection {
         self.fill(worker, keep)?;
         for i in 0..3 {
             if self.spaces[i].ack && !(i == 0 && self.level == 2) && !(i < 2 && self.confirmed) {
-                self.transmit(i, Vec::new())?;
+                self.transmit(i, Vec::new(), false)?;
             }
         }
         Some(())
@@ -503,6 +537,12 @@ impl Client for Connection {
             return false;
         }
         self.outstanding() != 0
+    }
+
+    fn flush(&mut self, worker: &mut Worker<'_>, _slot: u32) -> bool {
+        if self.send_datagram().is_some() { return true; }
+        worker.counts.errors += self.outstanding() as u64;
+        false
     }
 
     fn timeout(&mut self, now: Instant) -> u32 {

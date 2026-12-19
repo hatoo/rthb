@@ -55,6 +55,16 @@ impl Input {
         }
     }
 
+    // A contiguous frame needs no reassembly. The caller parses it in
+    // place and retains any unconsumed suffix in data.
+    pub fn direct(&mut self, start: u64, len: usize, fin: bool) -> bool {
+        if start != self.offset || !self.data.is_empty() || !self.gaps.is_empty()
+            || self.end.is_some() { return false; }
+        self.offset += len as u64;
+        if fin { self.end = Some(self.offset); }
+        true
+    }
+
     pub fn add(&mut self, start: u64, bytes: &[u8], fin: bool) -> Option<()> {
         let end = start + bytes.len() as u64;
         if let Some(size) = self.end {

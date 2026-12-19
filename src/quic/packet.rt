@@ -54,9 +54,9 @@ impl Space {
     }
 }
 
-pub(super) fn seal(slot: u32, level: usize, phase: bool, pn: u64, dest: &[u8], source: &[u8], token: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn seal(out: &mut Vec<u8>, slot: u32, level: usize, phase: bool, pn: u64, dest: &[u8], source: &[u8], token: &[u8], ack: &[u8], body: &[u8]) -> Option<()> {
     // Four-byte packet numbers keep the header protection sample aligned.
-    let mut out = Vec::with_capacity(1280);
+    out.clear();
     if level == 2 {
         out.push(if phase { 0x47 } else { 0x43 });
         out.extend_from_slice(dest);
@@ -67,26 +67,27 @@ pub(super) fn seal(slot: u32, level: usize, phase: bool, pn: u64, dest: &[u8], s
         out.push(source.len() as u8);
         out.extend_from_slice(source);
         if level == 0 {
-            put(&mut out, token.len() as u64);
+            put(out, token.len() as u64);
             out.extend_from_slice(token);
             if out.len() > 1160 { return None; }
         }
-        let mut length = 4 + body.len() + 16;
+        let mut length = 4 + ack.len() + body.len() + 16;
         if level == 0 { length = length.max(1200 - out.len() - 2); }
         out.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
     }
     let pos = out.len();
     out.extend_from_slice(&(pn as u32).to_be_bytes());
     let head = out.len();
+    out.extend_from_slice(ack);
     out.extend_from_slice(body);
     if level == 0 && out.len() < 1184 { out.resize(1184, 0); }
     out.resize(out.len() + 16, 0);
-    if out.len() > 1200 || !ffi::qt_aead(slot, level as u32, true, 0, pn, &mut out, head) { return None; }
+    if out.len() > 1200 || !ffi::qt_aead(slot, level as u32, true, 0, pn, out, head) { return None; }
     let mut mask = [0u8; 16];
     if !ffi::qt_mask(slot, level as u32, true, &out[head..], &mut mask) { return None; }
     out[0] ^= mask[0] & if level == 2 { 31 } else { 15 };
     for i in 0..4 { out[pos+i] ^= mask[i+1]; }
-    Some(out)
+    Some(())
 }
 
 pub(super) struct Header {

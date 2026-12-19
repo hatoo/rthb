@@ -20,22 +20,31 @@ def udp():
 
 @contextmanager
 def loss(port):
-    # Drop the first Initial and the first 1-RTT datagram. Forward everything
-    # else, including Retry, over the same UDP socket.
+    # Drop the first Initial and 1-RTT datagrams, then reverse the first
+    # two large short-header response packets to exercise reassembly.
     with udp() as relay:
         relay.settimeout(.1)
         server = ("127.0.0.1", port)
         stop = threading.Event()
         dropped = set()
+        reordered = threading.Event()
 
         def run():
-            client = None
+            client = held = None
             while not stop.is_set():
                 try:
                     data, sender = relay.recvfrom(65536)
                 except socket.timeout:
                     continue
                 if sender == server:
+                    if not reordered.is_set() and not data[0] & 128 and len(data) >= 900:
+                        if held is None:
+                            held = data
+                            continue
+                        relay.sendto(data, client)
+                        relay.sendto(held, client)
+                        reordered.set()
+                        continue
                     relay.sendto(data, client)
                     continue
                 client = sender
@@ -49,7 +58,7 @@ def loss(port):
         thread.start()
         try:
             yield relay.getsockname()[1]
-            assert dropped == {12, 0}
+            assert dropped == {12, 0} and reordered.is_set()
         finally:
             stop.set()
             thread.join()
@@ -91,6 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with udp() as one, udp() as two:
         port, retry = one.getsockname()[1], two.getsockname()[1]
     (root / "body.bin").write_bytes(b"a" * (5 * 1024 * 1024))
+    (root / "fragmented.bin").write_bytes(b"x" * 8192)
     config = root / "nginx.conf"
     config.write_text(f"""
 daemon off;
@@ -99,6 +109,7 @@ pid nginx.pid;
 error_log stderr error;
 events {{ worker_connections 8192; }}
 http {{
+    log_format port_only "$remote_port";
     access_log off;
     client_body_temp_path body;
     proxy_temp_path proxy;
@@ -114,6 +125,13 @@ http {{
         http3 on;
         root {root};
         location = /body.bin {{ }}
+        location = /fragmented.bin {{
+            add_header X-Long "{'a' * 3000}";
+        }}
+        location = /single {{
+            access_log {root}/single.log port_only;
+            return 200 "ok";
+        }}
         location = /missing {{ return 404; }}
         location = /empty {{ return 204; }}
         location = /test {{
@@ -140,6 +158,11 @@ http {{
                     break
                 time.sleep(.02)
             check(port, 1)
+            # Multiple ready sockets share a send batch. Verify the exact
+            # budget on both sides, including a partial final batch.
+            check(port, 4099, "-p", "1", "-t", "2", connections=64, path="/single")
+            ports = (root / "single.log").read_text().splitlines()
+            assert len(ports) == 4099 and len(set(ports)) == 64
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")
@@ -152,7 +175,7 @@ http {{
             check(port, 1, "--server-name", "wrong.example", result=1)
             check(retry, 500, "-p", "10", connections=2)
             with loss(retry) as relay:
-                check(relay, 1)
+                check(relay, 2, path="/fragmented.bin")
             for flags in (["--http2"], ["--h2c"], ["--tls-resume"],
                           ["--disable-keep-alive", "-p", "2"]):
                 check(port, 1, *flags, result=2)

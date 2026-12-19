@@ -61,6 +61,10 @@ pub(super) struct Response {
     pub id: u64,
     pub input: Input,
     pub credit: u64,
+    frames: Frames,
+}
+
+struct Frames {
     skip: u64,
     code: u32,
     trailers: bool,
@@ -68,11 +72,28 @@ pub(super) struct Response {
 
 impl Response {
     pub fn new(id: u64, credit: u64) -> Self {
-        Response { id, input: Input::new(), credit, skip: 0, code: 0, trailers: false }
+        Response { id, input: Input::new(), credit,
+                   frames: Frames { skip: 0, code: 0, trailers: false } }
     }
 
-    pub fn read(&mut self) -> Option<Option<u32>> {
-        let mut r = Reader::new(&self.input.data);
+    pub fn read(&mut self, offset: u64, data: &[u8], fin: bool) -> Option<Option<u32>> {
+        if self.input.direct(offset, data.len(), fin) {
+            let used = self.frames.parse(data)?;
+            if used < data.len() { self.input.data.extend_from_slice(&data[used..]); }
+        } else {
+            self.input.add(offset, data, fin)?;
+            let used = self.frames.parse(&self.input.data)?;
+            self.input.discard(used);
+        }
+        if !self.input.finished() { return Some(None); }
+        if self.frames.skip != 0 || !self.input.data.is_empty() || self.frames.code == 0 { return None; }
+        Some(Some(self.frames.code))
+    }
+}
+
+impl Frames {
+    fn parse(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut r = Reader::new(bytes);
         let mut used = 0;
         while r.left() > 0 {
             if self.skip != 0 {
@@ -98,10 +119,7 @@ impl Response {
             }
             used = r.pos;
         }
-        self.input.discard(used);
-        if !self.input.finished() { return Some(None); }
-        if self.skip != 0 || !self.input.data.is_empty() || self.code == 0 { return None; }
-        Some(Some(self.code))
+        Some(used)
     }
 }
 

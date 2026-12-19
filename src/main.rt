@@ -193,7 +193,7 @@ trait Client {
     fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Self>;
     // A false result releases the slot after accounting for completed and failed requests.
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool;
-    // Only HTTP/1.1 queues follow-up requests.
+    // HTTP/1.1 and single-stream HTTP/3 can queue writes until the end of an epoll batch.
     fn flush(&mut self, _worker: &mut Worker<'_>, _slot: u32) -> bool { unreachable!() }
     fn timeout(&mut self, now: Instant) -> u32;
     fn extra_streams(&self) -> usize;
