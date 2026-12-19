@@ -1,0 +1,102 @@
+"""Check time-limited runs with local peers that leave requests outstanding."""
+import socket
+import struct
+import subprocess
+import time
+from contextlib import contextmanager
+
+binary = "./bazel-bin/rthb"
+
+
+@contextmanager
+def timed(options, expected, connections=None):
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(2)
+        addr = "127.0.0.1:%d" % server.getsockname()[1]
+        cmd = [binary, *options, addr, "/"]
+        if connections is not None:
+            cmd.append(str(connections))
+        start = time.monotonic()
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                yield server
+                output, _ = proc.communicate(timeout=2)
+                elapsed = time.monotonic() - start
+                assert 0.19 <= elapsed < 2, elapsed
+                ok, other, errors = expected
+                total = sum(expected)
+                assert f"requests={total} 2xx={ok} other={other} io_errors={errors}" in output, output
+                assert f"elapsed=0.200000s requests/sec={total * 5:.2f}" in output, output
+                assert proc.returncode == (not total or ok != total), output
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def request(sock):
+    data = b""
+    while not data.endswith(b"\r\n\r\n"):
+        part = sock.recv(4096)
+        assert part
+        data += part
+    assert data.startswith(b"GET / HTTP/1.1")
+
+
+# Both workers get one response, then stall on the next request.
+with timed(["--duration", "200ms", "-t", "2"], (1, 1, 0), 2) as server:
+    a, _ = server.accept()
+    b, _ = server.accept()
+    for sock, status in ((a, 200), (b, 404)):
+        sock.settimeout(1)
+        request(sock)
+        sock.sendall(f"HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n".encode())
+        request(sock)
+a.close()
+b.close()
+
+# A silent server should not extend the run to the five-second I/O timeout.
+with timed(["-d", "200ms", "--disable-keep-alive"], (0, 0, 0)) as server:
+    conn, _ = server.accept()
+    conn.settimeout(1)
+    request(conn)
+conn.close()
+
+
+def frame(kind, flags, sid, payload=b""):
+    return struct.pack("!IBI", len(payload) << 8 | kind, flags, sid) + payload
+
+
+def read_frame(reader):
+    header, flags, sid = struct.unpack("!IBI", reader.read(9))
+    assert len(reader.read(header >> 8)) == header >> 8
+    return header & 255, flags, sid
+
+
+# Complete two responses, reset one stream, leave all replacements open.
+with timed(["--h2c", "-p", "3", "-d", "200ms"], (1, 1, 1)) as server:
+    conn, _ = server.accept()
+    conn.settimeout(1)
+    reader = conn.makefile("rb")
+    assert reader.read(24).startswith(b"PRI * HTTP/2.0")
+    assert [read_frame(reader)[0] for _ in range(3)] == [4, 8, 1]
+    conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+    assert read_frame(reader) == (4, 1, 0)
+    assert [read_frame(reader)[2] for _ in range(2)] == [3, 5]
+    conn.sendall(frame(1, 5, 3, b"\x88") + frame(1, 5, 1, b"\x8d")
+                 + frame(3, 0, 5, struct.pack("!I", 8)))
+    assert [read_frame(reader)[2] for _ in range(3)] == [7, 9, 11]
+reader.close()
+conn.close()
+
+for args in (["-d", "0"], ["-d", "0ms"], ["-d", "-1s"], ["--duration", "1x"],
+             ["-d", "1s", "--duration", "2s"], ["-d", "18446744073709551615h"],
+             ["-d", "1s", "127.0.0.1:1", "/", "5", "2"], ["-d"]):
+    cmd = [binary, *args]
+    if len(args) in (2, 4):
+        cmd.extend(["127.0.0.1:1", "/"])
+    result = subprocess.run(cmd, capture_output=True, timeout=2)
+    assert result.returncode == 2, result
+
+print("rthb duration tests passed")

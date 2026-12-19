@@ -167,7 +167,7 @@ impl Session {
                 let last = word(body) & 0x7fff_ffff;
                 let old = self.streams.len();
                 self.streams.retain(|s| s.id <= last);
-                counts.errors += (old - self.streams.len()) as u32;
+                counts.errors += (old - self.streams.len()) as u64;
                 return Some(());
             }
             WINDOW_UPDATE => {
@@ -250,6 +250,8 @@ impl Session {
             let stream = self.remove(i);
             if stream.code < 300 {
                 counts.success += 1;
+            } else {
+                counts.other += 1;
             }
         }
         Some(())
@@ -369,7 +371,7 @@ impl Client for Connection {
         if self.ready(worker, slot, readable, keep).is_some() {
             return true;
         }
-        worker.counts.errors += self.session.streams.len() as u32;
+        worker.counts.errors += self.session.streams.len() as u64;
         false
     }
 
