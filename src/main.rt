@@ -291,12 +291,13 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                     if extra >= 1000 { break; }
                 }
             }
-            if extra >= 64 {
+            let target = schedule::coalesce_target(extra);
+            if target != 0 {
                 let remaining = match deadline {
                     Some(end) => end.saturating_duration_since(Instant::now()).as_nanos(),
                     None => u128::MAX,
                 };
-                let delay = schedule::delay_us(extra, remaining);
+                let delay = schedule::delay_us(target, remaining);
                 if delay != 0 {
                     thread::sleep(Duration::from_micros(delay));
                 }

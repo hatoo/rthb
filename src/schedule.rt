@@ -26,20 +26,37 @@ pub(super) fn wait_ms(remaining: u128) -> u32
     remaining.min(50) as u32
 }
 
+// Even at low multiplexing, a brief pause after an empty poll lets
+// several connections become readable together. Preserve the original
+// one-microsecond-per-stream policy above 128 extra streams.
+#[inline]
+#[total]
+pub(super) fn coalesce_target(extra: usize) -> usize
+    ensures idle { extra < 12 → result ≡ 0 }
+    ensures small { 12 ≤ extra → extra ≤ 16 → result ≡ 64 }
+    ensures growing { 16 ≤ extra → extra ≤ 32 → result ≡ extra * 4 }
+    ensures plateau { 32 ≤ extra → extra ≤ 128 → result ≡ 128 }
+    ensures large { 128 ≤ extra → result ≡ extra }
+{
+    if extra < 12 { return 0; }
+    if extra >= 128 { return extra; }
+    (extra * 4).max(64).min(128)
+}
+
 // Zero means skip coalescing. The deadline is measured in nanoseconds,
 // whereas the sleep request is in microseconds.
 #[inline]
 #[total]
-pub(super) fn delay_us(extra: usize, remaining_ns: u128) -> u64
-    ensures bound { result ≤ 1000 × result ≤ extra }
+pub(super) fn delay_us(target_us: usize, remaining_ns: u128) -> u64
+    ensures bound { result ≤ 1000 × result ≤ target_us }
     ensures deadline { 0 < result → result * 1000 < remaining_ns }
-    ensures sparse { extra < 64 → result ≡ 0 }
-    ensures too_late { remaining_ns ≤ extra * 1000 → remaining_ns ≤ 1000000 → result ≡ 0 }
-    ensures normal { 64 ≤ extra → extra ≤ 1000 → extra * 1000 < remaining_ns → result ≡ extra }
-    ensures capped { 1000 ≤ extra → 1000000 < remaining_ns → result ≡ 1000 }
+    ensures sparse { target_us < 64 → result ≡ 0 }
+    ensures too_late { remaining_ns ≤ target_us * 1000 → remaining_ns ≤ 1000000 → result ≡ 0 }
+    ensures normal { 64 ≤ target_us → target_us ≤ 1000 → target_us * 1000 < remaining_ns → result ≡ target_us }
+    ensures capped { 1000 ≤ target_us → 1000000 < remaining_ns → result ≡ 1000 }
 {
-    let delay = extra.min(1000) as u64;
-    if extra < 64 || delay as u128 * 1000 >= remaining_ns { 0 } else { delay }
+    let delay = target_us.min(1000) as u64;
+    if target_us < 64 || delay as u128 * 1000 >= remaining_ns { 0 } else { delay }
 }
 
 // The first request per connection is already reserved.

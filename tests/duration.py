@@ -104,6 +104,27 @@ with timed(["--h2c", "-p", "3", "-d", "200ms"], (1, 1, 1)) as server:
 reader.close()
 conn.close()
 
+# Two workers, each with 15 extra streams. Let the initial burst settle,
+# then check that both workers replace completed streams before the cutoff.
+with timed(["--h2c", "-t", "2", "-p", "16", "-d", "200ms"], (4, 0, 0), 2) as server:
+    peers = [server.accept()[0] for _ in range(2)]
+    readers = [sock.makefile("rb") for sock in peers]
+    for sock, reader in zip(peers, readers):
+        sock.settimeout(1)
+        assert reader.read(24).startswith(b"PRI * HTTP/2.0")
+        assert [read_frame(reader)[0] for _ in range(3)] == [4, 8, 1]
+        sock.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0)
+        assert [read_frame(reader)[2] for _ in range(15)] == list(range(3, 32, 2))
+    time.sleep(0.005)
+    for sock in peers:
+        sock.sendall(frame(1, 5, 1, b"\x88") + frame(1, 5, 3, b"\x88"))
+    for reader in readers:
+        assert [read_frame(reader)[2] for _ in range(2)] == [33, 35]
+for reader, sock in zip(readers, peers):
+    reader.close()
+    sock.close()
+
 for args in (["-d", "0"], ["-d", "0ms"], ["-d", "-1s"], ["--duration", "1x"],
              ["-d", "1s", "--duration", "2s"], ["-d", "18446744073709551615h"],
              ["-d", "1s", "127.0.0.1:1", "/", "5", "2"], ["-d"]):
