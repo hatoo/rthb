@@ -67,3 +67,15 @@ status_name =
   let word = (((sta * 32 + 9) * 64 + 45) * 32 + 8) * 4 + 3 in
   [ word / 2 ^ 32, word / 2 ^ 24 % 256, word / 2 ^ 16 % 256,
     word / 256 % 256, word % 256 ]
+
+-- Connections owned by workers with indices in [0, k).
+abbrev pub connections_before : ℕ → ℕ → ℕ → ℕ
+connections_before k workers limit =
+  (limit / workers) * k + cond (ltb k (limit % workers)) k (limit % workers)
+
+-- Prefix of [0,total) covered when the next atomic ticket is begin.
+abbrev pub covered : ℕ → ℕ → ℕ
+covered begin total = total - (total - begin)
+
+abbrev pub grant : ℕ → ℕ → ℕ → ℕ
+grant begin total batch = covered (begin + batch) total - covered begin total

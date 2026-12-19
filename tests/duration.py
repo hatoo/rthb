@@ -1,4 +1,5 @@
 """Check time-limited runs with local peers that leave requests outstanding."""
+import select
 import socket
 import struct
 import subprocess
@@ -55,6 +56,19 @@ with timed(["--duration", "200ms", "-t", "2"], (1, 1, 0), 2) as server:
         request(sock)
 a.close()
 b.close()
+
+# Seven connections split across three workers. Keep each socket busy so
+# any eighth connection must be an over-allocation, not a replacement.
+with timed(["-d", "200ms", "-t", "3"], (7, 0, 0), 7) as server:
+    peers = [server.accept()[0] for _ in range(7)]
+    for sock in peers:
+        sock.settimeout(1)
+        request(sock)
+        sock.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        request(sock)
+    assert not select.select([server], [], [], 0.02)[0]
+for sock in peers:
+    sock.close()
 
 # A silent server should not extend the run to the five-second I/O timeout.
 with timed(["-d", "200ms", "--disable-keep-alive"], (0, 0, 0)) as server:

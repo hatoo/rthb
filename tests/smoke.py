@@ -154,9 +154,13 @@ with Server(("127.0.0.1", 0), Handler) as server:
     assert server.peak == 4 and server.requests == 30
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
-    server.received = 0
-    check("/batch", 6301, 7, 0, "2xx=6301 other=0 io_errors=0", 7, ("-t", "3"))
-    assert server.received == 6301
+    # Seven initial requests, then 3 workers reserving up to 64 at a time.
+    # Check an empty pool, one ticket, full batches and partial tails.
+    for count in (7, 8, 7 + 96 * 64, 7 + 96 * 64 + 1, 6301):
+        server.received = 0
+        check("/batch", count, 7, 0, f"requests={count} 2xx={count} other=0 io_errors=0",
+              7, ("-t", "3"))
+        assert server.received == count, (server.received, count)
     check("/stall", 2, 2, 1, "io_errors=2")
     server.shutdown()
 check("/", 5, 2, 1, "io_errors=5")

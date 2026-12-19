@@ -2,6 +2,7 @@
 #![targets("x86_64-linux")]
 
 mod epoll;
+mod schedule;
 mod http;
 mod hpack;
 mod h2;
@@ -10,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::{Barrier, OnceLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,8 +35,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
         (value, 1000)
     };
     let n: u64 = digits.parse().ok()?;
-    if n == 0 { return None; }
-    let duration = Duration::from_millis(n.checked_mul(scale)?);
+    let duration = Duration::from_millis(schedule::millis(n, scale)?);
     Instant::now().checked_add(duration)?;
     Some(duration)
 }
@@ -148,31 +148,6 @@ struct Budget<'a> {
     pool: &'a Work,
     left: usize,
     exhausted: bool,
-}
-
-impl<'a> Budget<'a> {
-    fn take(&mut self) -> bool {
-        if self.left == 0 {
-            if self.exhausted {
-                return false;
-            }
-            // Timed runs have no shared ticket counter to advance.
-            let total = match self.pool.total {
-                Some(n) => n,
-                None => return true,
-            };
-            // Only the ticket numbers are shared. No connection data is published.
-            let batch = self.pool.batch;
-            let begin = self.pool.next.fetch_add(batch, Ordering::Relaxed);
-            if begin >= total {
-                self.exhausted = true;
-                return false;
-            }
-            self.left = (total - begin).min(batch);
-        }
-        self.left -= 1;
-        true
-    }
 }
 
 struct Counts {
@@ -288,7 +263,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
             if !polling {
                 let before = Instant::now();
                 if before >= end { return; }
-                wait_ms = end.duration_since(before).as_millis().min(50) as u32;
+                wait_ms = schedule::wait_ms(end.duration_since(before).as_millis());
             }
         }
         let n = events.wait(ep, wait_ms).unwrap_or_else(|err| {
@@ -317,12 +292,13 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                 }
             }
             if extra >= 64 {
-                // One microsecond per extra stream, at most one millisecond.
-                let delay = Duration::from_micros(extra.min(1000) as u64);
-                if let Some(end) = deadline {
-                    if end.duration_since(now) > delay { thread::sleep(delay); }
-                } else {
-                    thread::sleep(delay);
+                let remaining = match deadline {
+                    Some(end) => end.saturating_duration_since(Instant::now()).as_nanos(),
+                    None => u128::MAX,
+                };
+                let delay = schedule::delay_us(extra, remaining);
+                if delay != 0 {
+                    thread::sleep(Duration::from_micros(delay));
                 }
                 polling = false;
             }
@@ -368,18 +344,14 @@ fn poller() -> std::os::fd::OwnedFd {
     })
 }
 
-fn share(index: u32, workers: u32, limit: u32) -> u32 {
-    limit / workers + if index < limit % workers { 1 } else { 0 }
-}
-
 fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Option<Duration>, limit: u32,
              keep_alive: bool, workers: u32, parallel: u32) -> (Counts, f64) {
     // Smaller runs use finer-grained reservations to keep workers occupied.
-    let batch = ((count.unwrap_or(limit) - limit) / workers / 32).max(1).min(64);
+    let batch = schedule::batch_size(count.unwrap_or(limit), limit, workers);
     let pool = Work {
         next: AtomicUsize::new(limit as usize),
         total: count.map(|n| n as usize),
-        batch: batch as usize,
+        batch,
         parallel,
         coalesce: workers > 1 && parallel > 1,
     };
@@ -390,7 +362,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
     thread::scope(|scope| {
         let mut handles = Vec::new();
         for index in 1..workers {
-            let slots = share(index, workers, limit);
+            let slots = schedule::share(index, workers, limit);
             let ready = &gate;
             let shared_stop = &stop;
             let handle = thread::Builder::new().spawn_scoped(scope, move || {
@@ -405,7 +377,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         }
 
         // The calling thread is worker zero, including for single-thread runs.
-        let slots = share(0, workers, limit);
+        let slots = schedule::share(0, workers, limit);
         gate.wait();
         // Publish one monotonic deadline after all pollers are ready.
         let start = Instant::now();

@@ -1,0 +1,78 @@
+-- Number atomic fetch_add operations in their modification order. The
+-- caller that wins a particular ticket does not matter to these bounds.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.rthb.specs use covered, grant
+from std.Path use ◌≡◌
+
+mod _ (first total batch : ℕ) where
+  -- first is the number of requests assigned at connection startup.
+  pub cursor : ℕ → ℕ
+  cursor zero = first
+  cursor (suc k) = cursor k + batch
+
+  pub reserved : ℕ → ℕ
+  reserved zero = first
+  reserved (suc k) = reserved k + grant (cursor k) total batch
+
+  pub coverage : (k : ℕ) → first ≤ total → reserved k ≡ covered (cursor k) total
+  unfolding reserved cursor
+  coverage zero valid = omega
+  coverage (suc k) valid =
+    let previous = coverage k valid in
+    omega only previous
+
+  pub complete : (k : ℕ) → first ≤ total → total ≤ cursor k → reserved k ≡ total
+  complete k valid done =
+    let all = coverage k valid in
+    omega only (all, done)
+
+  pub ordered : (i j : ℕ) → i < j → cursor i + batch ≤ cursor j
+  unfolding cursor
+  ordered i zero before = absurd (omega only before)
+  ordered i (suc j) before =
+    let step : i < j → cursor i + batch ≤ cursor j = ordered i j in
+    grind only (before, step)
+
+  pub disjoint : (i j : ℕ) → i < j → cursor i + grant (cursor i) total batch ≤ cursor j
+  disjoint i j before =
+    let later = ordered i j before in
+    omega only later
+
+  pub bound : (k : ℕ) → batch ≤ 64 → cursor k ≤ first + k * 64
+  unfolding cursor
+  bound zero size = omega
+  bound (suc k) size =
+    let previous = bound k size in
+    omega only (previous, size)
+
+  pub no_wrap : (k workers : ℕ) → first ≤ total → total < 4294967296 →
+      workers ≤ first → batch ≤ 64 → k ≤ total + workers → cursor k < 18446744073709551616
+  no_wrap k workers valid fits live size attempts =
+    let limit = bound k size in
+    omega only (limit, valid, fits, live, attempts)
+
+  -- An empty reservation contributes one miss, a nonempty one contributes zero.
+  pub misses : ℕ → ℕ
+  misses zero = 0
+  misses (suc k) = misses k + (1 - grant (cursor k) total batch)
+
+  pub attempts : (k : ℕ) → first + k ≤ reserved k + misses k
+  unfolding reserved misses
+  attempts zero = omega
+  attempts (suc k) =
+    let previous = attempts k in
+    omega only previous
+
+  -- Each worker stops fetching after its first empty grant. With at most
+  -- one miss per worker, even the last increment fits the 64-bit counter.
+  pub counter_safe : (k workers : ℕ) → first ≤ total → total < 4294967296 →
+      workers ≤ first → batch ≤ 64 → misses k ≤ workers → cursor k < 18446744073709551616
+  counter_safe k workers valid fits live size stopped =
+    let assigned = coverage k valid in
+    let calls = attempts k in
+    no_wrap k workers valid fits live size (omega only (assigned, calls, stopped))
+
+  pub exhausted : (k : ℕ) → first ≤ total → 0 < batch →
+      grant (cursor k) total batch ≡ 0 → reserved k ≡ total
+  exhausted k valid positive empty =
+    complete k valid (omega only (positive, empty))

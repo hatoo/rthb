@@ -1,0 +1,138 @@
+// Pure arithmetic shared by the HTTP/1.1 and h2c event loops.
+#![dialect(Rattle)]
+
+use super::Budget;
+use std::sync::atomic::Ordering;
+
+#[total]
+pub(super) fn millis(n: u64, scale: u64) -> Option<u64>
+    ensures exact { (ms : ℕ) → result ≡ Some ms → ms ≡ n * scale × 0 < ms }
+    ensures complete { 0 < n * scale → n * scale < 18446744073709551616 → result ≡ Some (n * scale) }
+    ensures overflow { 18446744073709551616 ≤ n * scale → result ≡ None }
+    ensures zero { n * scale ≡ 0 → result ≡ None }
+{
+    let ms = n.checked_mul(scale)?;
+    if ms == 0 { None } else { Some(ms) }
+}
+
+// epoll_wait takes whole milliseconds. Never round a partial millisecond up.
+#[inline]
+#[total]
+pub(super) fn wait_ms(remaining: u128) -> u32
+    ensures bounded { result ≤ 50 × result ≤ remaining }
+    ensures short { remaining ≤ 50 → result ≡ remaining }
+    ensures long { 50 ≤ remaining → result ≡ 50 }
+{
+    remaining.min(50) as u32
+}
+
+// Zero means skip coalescing. The deadline is measured in nanoseconds,
+// whereas the sleep request is in microseconds.
+#[inline]
+#[total]
+pub(super) fn delay_us(extra: usize, remaining_ns: u128) -> u64
+    ensures bound { result ≤ 1000 × result ≤ extra }
+    ensures deadline { 0 < result → result * 1000 < remaining_ns }
+    ensures sparse { extra < 64 → result ≡ 0 }
+    ensures too_late { remaining_ns ≤ extra * 1000 → remaining_ns ≤ 1000000 → result ≡ 0 }
+    ensures normal { 64 ≤ extra → extra ≤ 1000 → extra * 1000 < remaining_ns → result ≡ extra }
+    ensures capped { 1000 ≤ extra → 1000000 < remaining_ns → result ≡ 1000 }
+{
+    let delay = extra.min(1000) as u64;
+    if extra < 64 || delay as u128 * 1000 >= remaining_ns { 0 } else { delay }
+}
+
+// The first request per connection is already reserved.
+#[total]
+pub(super) fn batch_size(total: u32, limit: u32, workers: u32) -> usize
+    ensures range { 1 ≤ result × result ≤ 64 }
+    ensures small { 0 < workers → (total - limit) / workers / 32 ≤ 1 → result ≡ 1 }
+    ensures large { 0 < workers → 64 ≤ (total - limit) / workers / 32 → result ≡ 64 }
+    ensures middle {
+        0 < workers → 1 ≤ (total - limit) / workers / 32 →
+        (total - limit) / workers / 32 ≤ 64 → result ≡ (total - limit) / workers / 32 }
+{
+    let remaining = total.saturating_sub(limit);
+    let target = remaining / workers.max(1) / 32;
+    target.max(1).min(64) as usize
+}
+
+// Clip the last reservation to the remaining request budget.
+#[inline]
+#[total]
+pub(super) fn claim(begin: usize, total: usize, batch: usize) -> usize
+    ensures exact { result ≡ specs.grant begin total batch }
+    ensures exhausted { total ≤ begin → result ≡ 0 }
+    ensures bound { result ≤ batch }
+    ensures available { begin < total → 0 < batch → 0 < result × begin + result ≤ total }
+    ensures full { begin + batch ≤ total → result ≡ batch }
+    ensures tail { begin ≤ total → total ≤ begin + batch → begin + result ≡ total }
+{
+    if begin >= total { 0 } else { (total - begin).min(batch) }
+}
+
+#[total]
+pub(super) fn share(index: u32, workers: u32, limit: u32) -> u32
+    ensures invalid { workers ≤ index → result ≡ 0 }
+    ensures range { index < workers → workers ≤ limit → 0 < result × result ≤ limit }
+    ensures start { index < workers → specs.connections_before 0 workers limit ≡ 0 }
+    ensures step {
+        index < workers → specs.connections_before index workers limit + result
+        ≡ specs.connections_before (index + 1) workers limit }
+    ensures conservation { index < workers → specs.connections_before workers workers limit ≡ limit }
+    ensures fair { index < workers → limit / workers ≤ result × result ≤ limit / workers + 1 }
+    ensures first { index < workers → index < limit % workers → result ≡ limit / workers + 1 }
+    ensures rest { index < workers → limit % workers ≤ index → result ≡ limit / workers }
+{
+    if index >= workers { return 0; }
+    limit / workers + if index < limit % workers { 1 } else { 0 }
+}
+
+impl<'a> Budget<'a> {
+    // Use the first request from this grant immediately. All remaining
+    // requests stay local until exhausted, regardless of other workers.
+    #[inline]
+    #[total]
+    fn refill(&mut self, begin: usize, total: usize, batch: usize) -> bool
+        ensures stopped {
+            specs.grant begin total batch ≡ 0 →
+            result ≡ false × self.new.exhausted ≡ true × self.new.left ≡ 0 }
+        ensures consumed {
+            0 < specs.grant begin total batch →
+            result ≡ true × self.new.exhausted ≡ false ×
+            self.new.left + 1 ≡ specs.grant begin total batch }
+        ensures empty { result ≡ false → self.new.exhausted ≡ true }
+        ensures issued { result ≡ true → self.new.exhausted ≡ false }
+    {
+        let amount = claim(begin, total, batch);
+        self.exhausted = amount == 0;
+        self.left = amount.saturating_sub(1);
+        amount != 0
+    }
+
+    #[inline]
+    #[total]
+    pub(super) fn take(&mut self) -> bool
+        ensures stopped { self.old.exhausted ≡ true → result ≡ false × self.new.exhausted ≡ true }
+        ensures local {
+            self.old.exhausted ≡ false → 0 < self.old.left →
+            result ≡ true × self.new.left + 1 ≡ self.old.left × self.new.exhausted ≡ false }
+        ensures empty { result ≡ false → self.new.exhausted ≡ true }
+        ensures issued { result ≡ true → self.new.exhausted ≡ false }
+    {
+        if self.exhausted { return false; }
+        if self.left == 0 {
+            // Timed runs have no shared ticket counter to advance.
+            let total = match self.pool.total {
+                Some(n) => n,
+                None => return true,
+            };
+            // Only the ticket numbers are shared. No connection data is published.
+            let batch = self.pool.batch;
+            let begin = self.pool.next.fetch_add(batch, Ordering::Relaxed);
+            return self.refill(begin, total, batch);
+        }
+        self.left -= 1;
+        true
+    }
+}
