@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 
 mod ffi {
     unsafe extern "C" {
-        pub(super) safe fn rthb_tls_init(host: &[u8], ca: &[u8], h2: bool) -> bool;
+        pub(super) safe fn rthb_tls_init(host: &[u8], ca: &[u8], h2: bool, resume: bool) -> bool;
         pub(super) safe fn rthb_tls_new(fd: i32, slot: u32) -> usize;
         pub(super) safe fn rthb_tls_connect(handle: usize) -> isize;
         pub(super) safe fn rthb_tls_read(handle: usize, buf: &mut [u8], pending: &mut bool) -> isize;
@@ -14,9 +14,9 @@ mod ffi {
     }
 }
 
-pub fn init(name: &str, ca: &str, h2: bool) -> bool {
+pub fn init(name: &str, ca: &str, h2: bool, resume: bool) -> bool {
     // Called once before spawning workers. C copies the strings.
-    ffi::rthb_tls_init(name.as_bytes(), ca.as_bytes(), h2)
+    ffi::rthb_tls_init(name.as_bytes(), ca.as_bytes(), h2, resume)
 }
 
 const WANT_READ: isize = -1;
@@ -72,13 +72,19 @@ impl Transport {
         }
     }
 
-    pub fn connected(&mut self, ep: u32, slot: u32) -> Option<bool> {
+    pub fn connected(&mut self, ep: u32, slot: u32, counts: &mut crate::Counts) -> Option<bool> {
         if self.tcp.take_error().ok()?.is_some() { return None; }
         if self.handle == 0 { return Some(true); }
         let rc = ffi::rthb_tls_connect(self.handle);
-        if rc == 1 { Some(true) }
-        else if self.wait_for(ep, slot, rc) { Some(false) }
-        else { None }
+        match rc {
+            1 => counts.full += 1,
+            2 => counts.resumed += 1,
+            _ => {
+                if self.wait_for(ep, slot, rc) { return Some(false); }
+                return None;
+            }
+        }
+        Some(true)
     }
 
     pub fn should_read(&self, readable: bool) -> bool {

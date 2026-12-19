@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 @contextmanager
-def client(*options, count=1, trusted=True, protocol="http/1.1", error=None):
+def client(*options, count=1, trusted=True, protocol="http/1.1", error=None, resumed=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     if protocol:
@@ -28,11 +28,17 @@ def client(*options, count=1, trusted=True, protocol="http/1.1", error=None):
             cmd.extend(["--cacert", cert])
         cmd.extend([f"127.0.0.1:{port}", "/test", str(count)])
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
-            def accept(raw=False):
+            def accept(raw=False, rotate=False):
                 conn, _ = server.accept()
                 conn.settimeout(4)
                 if raw:
                     return conn, context
+                if rotate:
+                    # A fresh server context cannot decrypt the old ticket.
+                    fresh = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    fresh.load_cert_chain(cert, key)
+                    fresh.set_alpn_protocols([protocol])
+                    return fresh.wrap_socket(conn, server_side=True)
                 return context.wrap_socket(conn, server_side=True)
 
             try:
@@ -41,6 +47,8 @@ def client(*options, count=1, trusted=True, protocol="http/1.1", error=None):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+            if resumed is not None:
+                assert f"tls_full={count - resumed} tls_resumed={resumed}" in out, out
             if error:
                 assert proc.returncode == 1 and error in err and "io_errors=1" in out, (out, err)
             else:
@@ -104,6 +112,31 @@ with tempfile.TemporaryDirectory() as tmp:
                 conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
         assert names == [None, None]
 
+    # Check on the server that the second TCP connection actually resumes.
+    for options, expected in [([], False), (["--tls-resume"], True)]:
+        with client("--disable-keep-alive", *options, count=2, resumed=1 if expected else None) as (accept, _, _):
+            for reused in (False, expected):
+                with accept() as conn:
+                    assert conn.session_reused == reused
+                    assert b"Connection: close" in conn.recv(1024)
+                    conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    assert conn.recv(1) == b""
+
+    # HTTP/2 must still negotiate ALPN when resuming. A new ticket key
+    # forces a full handshake on the third connection.
+    with client("--http2", "--tls-resume", "--disable-keep-alive",
+                count=3, protocol="h2", resumed=1) as (accept, _, _):
+        for i in range(3):
+            with accept(rotate=i == 2) as conn, conn.makefile("rb") as reader:
+                assert conn.session_reused == (i == 1)
+                assert conn.selected_alpn_protocol() == "h2"
+                assert reader.read(24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                assert read_frame(reader)[:3] == (4, 0, 0)
+                assert read_frame(reader)[:3] == (8, 0, 0)
+                assert read_frame(reader)[:3] == (1, 5, 1)
+                conn.sendall(frame(4, 0, 0) + frame(1, 5, 1, b"\x88"))
+                assert conn.recv(1) == b""
+
     with client("--http2", "-p", "2", "--server-name", "localhost", count=2, protocol="h2") as (accept, port, names):
         with accept() as conn, conn.makefile("rb") as reader:
             assert names == ["localhost"] and conn.selected_alpn_protocol() == "h2"
@@ -137,7 +170,7 @@ with tempfile.TemporaryDirectory() as tmp:
             except ssl.SSLError:
                 pass
 
-for options in [["--tls", "--h2c"], ["--cacert", "ca.pem"], ["--server-name", "localhost"],
+for options in [["--tls-resume"], ["--tls", "--h2c"], ["--cacert", "ca.pem"], ["--server-name", "localhost"],
                 ["--tls", "--server-name", "evil\r\nHost: bad"]]:
     result = subprocess.run(["./bazel-bin/rthb", *options, "127.0.0.1:1", "/", "1"],
                             capture_output=True, timeout=3)

@@ -22,7 +22,38 @@ static SSL *lookup(uintptr_t id) {
     return id && id <= capacity ? slots[id - 1] : NULL;
 }
 static char name[256];
-static bool ip, http2;
+static bool ip, http2, resume;
+
+// The process has a single destination, trust store and ALPN choice.
+// Hold at most one epoll batch of sessions per worker, each offered once.
+struct sessions {
+    size_t count;
+    SSL_SESSION *items[64];
+};
+static CRYPTO_THREAD_LOCAL cache_key;
+
+static void free_sessions(void *ptr) {
+    struct sessions *cache = ptr;
+    while (cache->count) SSL_SESSION_free(cache->items[--cache->count]);
+    OPENSSL_free(cache);
+}
+
+static void remember_session(SSL *s) {
+    SSL_SESSION *session = SSL_get0_session(s);
+    if (!session || !SSL_SESSION_is_resumable(session)) return;
+    struct sessions *cache = CRYPTO_THREAD_get_local(&cache_key);
+    if (!cache) {
+        cache = OPENSSL_zalloc(sizeof *cache);
+        if (!cache) return;
+        if (!CRYPTO_THREAD_set_local(&cache_key, cache)) {
+            OPENSSL_free(cache);
+            return;
+        }
+    }
+    if (cache->count < 64 && SSL_SESSION_up_ref(session))
+        cache->items[cache->count++] = session;
+}
+
 static atomic_flag reported = ATOMIC_FLAG_INIT;
 
 static void report(const char *message) {
@@ -32,7 +63,7 @@ static void report(const char *message) {
     }
 }
 
-bool rthb_tls_init(const char *host, size_t len, const char *ca, size_t n, bool h2) {
+bool rthb_tls_init(const char *host, size_t len, const char *ca, size_t n, bool h2, bool reuse) {
     ERR_clear_error();
     if (atomic_flag_test_and_set(&started)) return false;
     if (!len || len >= sizeof name || memchr(host, 0, len)) return false;
@@ -40,6 +71,8 @@ bool rthb_tls_init(const char *host, size_t len, const char *ca, size_t n, bool 
     struct in6_addr bytes;
     ip = inet_pton(AF_INET, name, &bytes) == 1 || inet_pton(AF_INET6, name, &bytes) == 1;
     http2 = h2;
+    resume = reuse;
+    if (resume && !CRYPTO_THREAD_init_local(&cache_key, free_sessions)) goto fail;
     ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) goto fail;
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
@@ -84,6 +117,15 @@ uintptr_t rthb_tls_new(int fd, uint32_t slot) {
         SSL_set_hostflags(s, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (!SSL_set_tlsext_host_name(s, name) || !SSL_set1_host(s, name)) goto fail;
     }
+    if (resume) {
+        struct sessions *cache = CRYPTO_THREAD_get_local(&cache_key);
+        if (cache && cache->count) {
+            SSL_SESSION *session = cache->items[--cache->count];
+            int ok = SSL_set_session(s, session);
+            SSL_SESSION_free(session);
+            if (!ok) goto fail;
+        }
+    }
     slots[slot] = s;
     active++;
     return (uintptr_t)slot + 1;
@@ -121,7 +163,7 @@ intptr_t rthb_tls_connect(uintptr_t handle) {
     // Start read-ahead only after ALPN. Handshake reads must not hide
     // application records from the first EPOLLIN.
     SSL_set_read_ahead(s, 1);
-    return 1;
+    return SSL_session_reused(s) ? 2 : 1;
 }
 
 intptr_t rthb_tls_read(uintptr_t handle, void *buf, size_t len, bool *pending) {
@@ -161,6 +203,10 @@ void rthb_tls_free(uintptr_t handle, bool clean) {
         slots = NULL;
         capacity = 0;
     }
-    if (clean && SSL_is_init_finished(s)) SSL_shutdown(s);
+    if (clean && SSL_is_init_finished(s)) {
+        int rc = SSL_shutdown(s);
+        if (resume && rc >= 0 && SSL_get_verify_result(s) == X509_V_OK)
+            remember_session(s);
+    }
     SSL_free(s);
 }

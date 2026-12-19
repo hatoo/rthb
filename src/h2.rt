@@ -328,7 +328,7 @@ impl Connection {
     fn ready(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> Option<()> {
         let now = worker.now;
         if self.connecting {
-            if !self.stream.connected(worker.ep, slot)? { return Some(()); }
+            if !self.stream.connected(worker.ep, slot, &mut worker.counts)? { return Some(()); }
             self.connecting = false;
         }
         let h2 = &mut self.session;

@@ -21,7 +21,7 @@ fn usage() -> ! {
     eprintln!("Usage: rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]");
     eprintln!("       rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] -d DURATION IP:PORT /path [CONCURRENCY]");
     eprintln!("  -d, --duration DURATION   positive integer with ms, s (default), m or h");
-    eprintln!("  --tls [--server-name DNS] [--cacert FILE]   HTTPS (use --http2 for h2)");
+    eprintln!("  --tls [--server-name DNS] [--cacert FILE] [--tls-resume]   HTTPS (use --http2 for h2)");
     std::process::exit(2)
 }
 
@@ -94,9 +94,13 @@ impl Connection {
         Outcome::Pending
     }
 
-    fn ready(&mut self, ep: u32, slot: u32, request: &[u8], buf: &mut Vec<u8>, now: Instant) -> Outcome {
+    fn ready(&mut self, worker: &mut Worker<'_>, slot: u32) -> Outcome {
+        let ep = worker.ep;
+        let now = worker.now;
+        let request = worker.request;
+        let buf = &mut worker.buf;
         if self.connecting {
-            match self.stream.connected(ep, slot) {
+            match self.stream.connected(ep, slot, &mut worker.counts) {
                 Some(true) => self.connecting = false,
                 Some(false) => return Outcome::Pending,
                 _ => return Outcome::Error,
@@ -155,6 +159,8 @@ struct Counts {
     success: u64,
     other: u64,
     errors: u64,
+    full: u64,
+    resumed: u64,
 }
 
 // Grow once per worker on a full read. Keep the large buffer off the
@@ -176,12 +182,16 @@ struct Worker<'a> {
     counts: Counts,
     buf: Vec<u8>,
     now: Instant,
+    sends: Vec<u32>,
+    defer: bool,
 }
 
 trait Client {
     fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Self>;
     // A false result releases the slot after accounting for completed and failed requests.
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool;
+    // Only HTTP/1.1 queues follow-up requests.
+    fn flush(&mut self, _worker: &mut Worker<'_>, _slot: u32) -> bool { unreachable!() }
     fn timeout(&self, now: Instant) -> u32;
     fn extra_streams(&self) -> usize;
 }
@@ -192,7 +202,7 @@ impl Client for Connection {
     }
 
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, _readable: bool, keep: bool) -> bool {
-        match self.ready(worker.ep, slot, worker.request, &mut worker.buf, worker.now) {
+        match self.ready(worker, slot) {
             Outcome::Pending => return true,
             Outcome::Success => worker.counts.success += 1,
             Outcome::Other => worker.counts.other += 1,
@@ -204,11 +214,20 @@ impl Client for Connection {
         if keep && !self.stream.pending && self.response.reusable() && worker.budget.take() {
             self.sent = 0;
             self.response.reset();
-            if let Outcome::Pending = self.send(worker.ep, slot, worker.request, worker.now) {
+            if worker.defer {
+                worker.sends.push(slot);
                 return true;
             }
-            worker.counts.errors += 1;
+            return self.flush(worker, slot);
         }
+        false
+    }
+
+    fn flush(&mut self, worker: &mut Worker<'_>, slot: u32) -> bool {
+        if let Outcome::Pending = self.send(worker.ep, slot, worker.request, worker.now) {
+            return true;
+        }
+        worker.counts.errors += 1;
         false
     }
 
@@ -223,9 +242,11 @@ fn run(ep: u32, addr: SocketAddr, request: &[u8], work: &Work, limit: u32, keep_
     let mut worker = Worker {
         ep, request,
         budget: Budget { pool: work, left: limit as usize, exhausted: false },
-        counts: Counts { success: 0, other: 0, errors: 0 },
+        counts: Counts { success: 0, other: 0, errors: 0, full: 0, resumed: 0 },
         buf: vec![0; INITIAL_READ],
         now: Instant::now(),
+        sends: Vec::new(),
+        defer: false,
     };
     if work.parallel > 0 {
         drive::<h2::Connection>(&mut worker, addr, limit, keep_alive, deadline);
@@ -319,6 +340,9 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         }
         after_batch = n > 0;
         worker.now = now;
+        // With many ready TLS sockets, send the next requests together
+        // after the reads. Small batches benefit from immediate replies.
+        worker.defer = worker.budget.pool.tls && n >= 8;
         for i in 0..n {
             let slot = events.slot(i);
             let id = slot as usize;
@@ -333,6 +357,15 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
             // Dropping the sole TcpStream closes the fd and removes it from epoll.
             slots[id] = None;
             free.push(id);
+        }
+        while let Some(slot) = worker.sends.pop() {
+            let id = slot as usize;
+            if let Some(conn) = &mut slots[id] {
+                if !conn.flush(worker, slot) {
+                    slots[id] = None;
+                    free.push(id);
+                }
+            }
         }
         if now.duration_since(sweep).as_millis() >= 50 {
             sweep = now;
@@ -404,6 +437,8 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
             counts.success += part.success;
             counts.other += part.other;
             counts.errors += part.errors;
+            counts.full += part.full;
+            counts.resumed += part.resumed;
         }
         // Socket teardown after the cutoff is outside the measurement window.
         let elapsed = match duration {
@@ -421,6 +456,7 @@ fn main() {
     let mut h2c = false;
     let mut http2 = false;
     let mut tls = false;
+    let mut resume = false;
     let mut name = None;
     let mut ca = None;
     let mut parallel = None;
@@ -438,6 +474,8 @@ fn main() {
             if arg == "--h2c" { h2c = true; }
         } else if arg == "--tls" {
             tls = true;
+        } else if arg == "--tls-resume" {
+            resume = true;
         } else if arg == "--server-name" {
             if name.is_some() { usage(); }
             let value = input.next().unwrap_or_else(|| usage());
@@ -492,14 +530,14 @@ fn main() {
         usage();
     }
     let streams = if http2 { parallel.unwrap_or(1) } else { 0 };
-    if tls && h2c || !tls && (name.is_some() || ca.is_some()) { usage(); }
+    if tls && h2c || !tls && (resume || name.is_some() || ca.is_some()) { usage(); }
     let authority = match &name {
         Some(host) => format!("{}:{}", host, addr.port()),
         None => addr.to_string(),
     };
     if tls {
         let host = name.unwrap_or_else(|| addr.ip().to_string());
-        if !tls::init(&host, ca.as_deref().unwrap_or(""), http2) {
+        if !tls::init(&host, ca.as_deref().unwrap_or(""), http2, resume) {
             eprintln!("TLS initialization failed");
             std::process::exit(1);
         }
@@ -515,6 +553,9 @@ fn main() {
     let (counts, elapsed) = benchmark(addr, &request, count, duration, limit, keep_alive, workers, streams, tls);
     let total = counts.success + counts.other + counts.errors;
     println!("requests={} 2xx={} other={} io_errors={}", total, counts.success, counts.other, counts.errors);
+    if resume {
+        println!("tls_full={} tls_resumed={}", counts.full, counts.resumed);
+    }
     println!("elapsed={:.6}s requests/sec={:.2}", elapsed, total as f64 / elapsed);
     if total == 0 || counts.success != total {
         std::process::exit(1);
