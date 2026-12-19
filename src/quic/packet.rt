@@ -1,0 +1,142 @@
+use super::{ffi, wire::{Reader, put}};
+
+pub(super) struct Space {
+    pub next: u64,
+    pub ack: bool,
+    // Descending, inclusive, disjoint packet number ranges.
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Space {
+    pub fn new() -> Self { Space { next: 0, ack: false, ranges: Vec::new() } }
+
+    pub fn expected(&self) -> u64 {
+        if self.ranges.is_empty() { 0 } else { self.ranges[0].1 + 1 }
+    }
+
+    pub fn received(&mut self, pn: u64) -> bool {
+        let mut i = 0;
+        while i < self.ranges.len() {
+            let (lo, hi) = self.ranges[i];
+            if pn > hi + 1 { break; }
+            if pn == hi + 1 { self.ranges[i].1 = pn; return true; }
+            if pn >= lo { return false; }
+            if pn + 1 == lo {
+                self.ranges[i].0 = pn;
+                if i + 1 < self.ranges.len() && self.ranges[i+1].1 + 1 == pn {
+                    let next = self.ranges.remove(i+1);
+                    self.ranges[i].0 = next.0;
+                }
+                return true;
+            }
+            i += 1;
+        }
+        if i == 32 { return false; }
+        self.ranges.insert(i, (pn, pn));
+        self.ranges.truncate(32);
+        true
+    }
+
+    pub fn acknowledge(&mut self, out: &mut Vec<u8>) {
+        if !self.ack || self.ranges.is_empty() { return; }
+        self.ack = false;
+        let (mut low, high) = self.ranges[0];
+        out.push(2);
+        put(out, high);
+        put(out, 0);
+        put(out, (self.ranges.len() - 1) as u64);
+        put(out, high - low);
+        for &(lo, hi) in &self.ranges[1..] {
+            put(out, low - hi - 2);
+            put(out, hi - lo);
+            low = lo;
+        }
+    }
+}
+
+pub(super) fn seal(slot: u32, level: usize, phase: bool, pn: u64, dest: &[u8], source: &[u8], token: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    // Four-byte packet numbers keep the header protection sample aligned.
+    let mut out = Vec::with_capacity(1280);
+    if level == 2 {
+        out.push(if phase { 0x47 } else { 0x43 });
+        out.extend_from_slice(dest);
+    } else {
+        out.push(if level == 0 { 0xc3 } else { 0xe3 });
+        out.extend_from_slice(&[0, 0, 0, 1, dest.len() as u8]);
+        out.extend_from_slice(dest);
+        out.push(source.len() as u8);
+        out.extend_from_slice(source);
+        if level == 0 {
+            put(&mut out, token.len() as u64);
+            out.extend_from_slice(token);
+            if out.len() > 1160 { return None; }
+        }
+        let mut length = 4 + body.len() + 16;
+        if level == 0 { length = length.max(1200 - out.len() - 2); }
+        out.extend_from_slice(&((length as u16) | 0x4000).to_be_bytes());
+    }
+    let pos = out.len();
+    out.extend_from_slice(&(pn as u32).to_be_bytes());
+    let head = out.len();
+    out.extend_from_slice(body);
+    if level == 0 && out.len() < 1184 { out.resize(1184, 0); }
+    out.resize(out.len() + 16, 0);
+    if out.len() > 1200 || !ffi::qt_aead(slot, level as u32, true, 0, pn, &mut out, head) { return None; }
+    let mut mask = [0u8; 16];
+    if !ffi::qt_mask(slot, level as u32, true, &out[head..], &mut mask) { return None; }
+    out[0] ^= mask[0] & if level == 2 { 31 } else { 15 };
+    for i in 0..4 { out[pos+i] ^= mask[i+1]; }
+    Some(out)
+}
+
+pub(super) struct Header {
+    pub level: usize,
+    pub source: Vec<u8>,
+    pub size: usize,
+    pub pos: usize,
+}
+
+pub(super) fn header(bytes: &[u8], local: &[u8]) -> Option<Header> {
+    let mut r = Reader::new(bytes);
+    let first = r.byte()?;
+    if first & 0x80 == 0 {
+        if r.take(local.len())? != local { return None; }
+        return Some(Header { level: 2, source: Vec::new(), size: bytes.len(), pos: r.pos });
+    }
+    let level = match (first >> 4) & 3 { 0 => 0, 2 => 1, _ => return None };
+    if r.take(4)? != [0,0,0,1] { return None; }
+    let n = r.byte()? as usize;
+    if r.take(n)? != local { return None; }
+    let n = r.byte()? as usize;
+    if n > 20 { return None; }
+    let source = r.take(n)?.to_vec();
+    if level == 0 && r.int()? != 0 { return None; }
+    let length = r.int()? as usize;
+    if length > r.left() { return None; }
+    Some(Header { level, source, size: r.pos + length, pos: r.pos })
+}
+
+pub(super) fn open(slot: u32, header: &Header, phase: &mut bool, expected: u64, bytes: &mut [u8]) -> Option<(u64, usize)> {
+    let pos = header.pos;
+    let level = header.level as u32;
+    if pos + 20 > bytes.len() { return None; }
+    let mut mask = [0u8; 16];
+    if !ffi::qt_mask(slot, level, false, &bytes[pos+4..], &mut mask) { return None; }
+    bytes[0] ^= mask[0] & if level == 2 { 31 } else { 15 };
+    let width = (bytes[0] & 3) as usize + 1;
+    let mut value = 0u64;
+    for i in 0..width {
+        bytes[pos+i] ^= mask[i+1];
+        value = value * 256 + bytes[pos+i] as u64;
+    }
+    let window = 1u64 << (8 * width);
+    let mut pn = (expected & !(window-1)) | value;
+    if pn + window / 2 <= expected && pn + window < (1u64 << 62) { pn += window; }
+    else if pn > expected + window/2 && pn >= window { pn -= window; }
+    // A packet from the preceding key phase may arrive after a key update.
+    let generation = if level != 2 || (bytes[0] & 4 != 0) == *phase { 0 }
+        else if pn < expected { -1 } else { 1 };
+    if !ffi::qt_aead(slot, level, false, generation, pn, bytes, pos + width) { return None; }
+    if generation == 1 { *phase = !*phase; }
+    Some((pn, pos + width))
+}

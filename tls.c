@@ -95,6 +95,22 @@ fail:
     return false;
 }
 
+SSL *verified_client(void) {
+    if (!atomic_load(&ready)) return NULL;
+    SSL *s = SSL_new(ctx);
+    if (!s) goto fail;
+    if (ip) {
+        if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s), name)) goto fail;
+    } else {
+        SSL_set_hostflags(s, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (!SSL_set_tlsext_host_name(s, name) || !SSL_set1_host(s, name)) goto fail;
+    }
+    return s;
+fail:
+    SSL_free(s);
+    return NULL;
+}
+
 uintptr_t rthb_tls_new(int fd, uint32_t slot) {
     if (!atomic_load(&ready) || fd < 0) return 0;
     if (slot >= capacity) {
@@ -109,14 +125,8 @@ uintptr_t rthb_tls_new(int fd, uint32_t slot) {
     }
     if (slots[slot]) return 0;
     ERR_clear_error();
-    SSL *s = SSL_new(ctx);
+    SSL *s = verified_client();
     if (!s || !SSL_set_fd(s, fd)) goto fail;
-    if (ip) {
-        if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s), name)) goto fail;
-    } else {
-        SSL_set_hostflags(s, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (!SSL_set_tlsext_host_name(s, name) || !SSL_set1_host(s, name)) goto fail;
-    }
     if (resume) {
         struct sessions *cache = CRYPTO_THREAD_get_local(&cache_key);
         if (cache && cache->count) {

@@ -111,3 +111,9 @@ impl Events {
         u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
     }
 }
+
+pub fn datagrams(ep: u32, fd: u32, slot: u32) -> bool {
+    let [a, b, c, d] = slot.to_le_bytes();
+    let event = [EPOLLIN, 0, 0, 0, a, b, c, d, 0, 0, 0, 0];
+    linux::epoll_ctl_add(ep, 1, fd, Some(&event)) == 0
+}

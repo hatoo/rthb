@@ -415,7 +415,7 @@ impl Client for Connection {
         self.session.streams.len().saturating_sub(1)
     }
 
-    fn timeout(&self, now: Instant) -> u32 {
+    fn timeout(&mut self, now: Instant) -> u32 {
         if now.duration_since(self.progress).as_secs() >= 5 {
             self.session.streams.len() as u32
         } else {

@@ -1,0 +1,515 @@
+// QUIC v1 client for the GET benchmark. Each epoll slot owns a connected
+// UDP socket. Spaces 0, 1 and 2 are Initial, Handshake and Application.
+// Only packet protection and the TLS transcript are delegated to OpenSSL.
+mod wire;
+mod packet;
+mod http3;
+mod qpack;
+pub(crate) use http3::request;
+
+mod ffi {
+    unsafe extern "C" {
+        pub(super) safe fn qt_random(bytes: &mut [u8]) -> bool;
+        pub(super) safe fn qt_retry(id: u32, pseudo: &[u8], cid: &[u8]) -> bool;
+        pub(super) safe fn qt_new(id: u32, cid: &[u8], params: &[u8]) -> bool;
+        pub(super) safe fn qt_free(id: u32);
+        pub(super) safe fn qt_handshake(id: u32, level: u32, data: &[u8], output: &mut [u8], written: &mut usize, params: &mut usize) -> i32;
+        pub(super) safe fn qt_aead(id: u32, level: u32, tx: bool, generation: i32, pn: u64, packet: &mut [u8], head: usize) -> bool;
+        pub(super) safe fn qt_mask(id: u32, level: u32, tx: bool, sample: &[u8], mask: &mut [u8]) -> bool;
+    }
+}
+
+use crate::{epoll, Client, Counts, Worker};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::time::Instant;
+use wire::{Input, Reader, put};
+use packet::Space;
+use http3::{Response, Uni};
+
+const WINDOW: u64 = 4 * 1024 * 1024;
+const CONNECTION_WINDOW: u64 = 16 * WINDOW;
+const PAYLOAD: usize = 1024;
+
+fn parameter(out: &mut Vec<u8>, id: u64, value: u64) {
+    let mut encoded = Vec::new();
+    put(&mut encoded, value);
+    put(out, id);
+    put(out, encoded.len() as u64);
+    out.extend_from_slice(&encoded);
+}
+
+fn parameters(source: &[u8]) -> Vec<u8> {
+    let mut out = vec![15, source.len() as u8];
+    out.extend_from_slice(source);
+    parameter(&mut out, 1, 15000);
+    parameter(&mut out, 3, 1472);
+    parameter(&mut out, 4, CONNECTION_WINDOW);
+    parameter(&mut out, 5, WINDOW);
+    parameter(&mut out, 7, 65536);
+    parameter(&mut out, 9, 8);
+    out.extend_from_slice(&[12, 0]); // disable_active_migration
+    out
+}
+
+struct Sent {
+    level: usize,
+    number: u64,
+    time: Instant,
+    frames: Vec<u8>,
+}
+
+pub(crate) struct Connection {
+    socket: UdpSocket,
+    slot: u32,
+    local: [u8; 8],
+    original: [u8; 8],
+    dest: Vec<u8>,
+    retry_source: Vec<u8>,
+    token: Vec<u8>,
+    spaces: [Space; 3],
+    crypto: [Input; 2],
+    crypto_sent: [u64; 2],
+    level: usize,
+    confirmed: bool,
+    phase: bool,
+    sent: Vec<Sent>,
+    cwnd: usize,
+    threshold: usize,
+    growth: usize,
+    pto_ms: u64,
+    streams: Vec<Response>,
+    uni: Vec<Uni>,
+    next: u64,
+    max_streams: u64,
+    max_stream_data: u64,
+    max_data: u64,
+    written: u64,
+    partial: usize,
+    reserved: bool,
+    consumed: u64,
+    credit: u64,
+    out: Vec<u8>,
+    draining: bool,
+    progress: Instant,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if self.level == 2 {
+            // Application CONNECTION_CLOSE, H3_NO_ERROR.
+            let _ = self.send(2, &[0x1d, 0x41, 0, 0]);
+        }
+        ffi::qt_free(self.slot);
+    }
+}
+
+impl Connection {
+    fn connect(ep: u32, slot: u32, addr: SocketAddr) -> Option<Self> {
+        let bind: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().ok()?;
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(addr).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        if !epoll::datagrams(ep, socket.as_raw_fd() as u32, slot) { return None; }
+        let mut local = [0u8; 8];
+        let mut original = [0u8; 8];
+        if !ffi::qt_random(&mut local) || !ffi::qt_random(&mut original)
+            || !ffi::qt_new(slot, &original, &parameters(&local)) { return None; }
+        let mut c = Connection {
+            socket, slot, local, original, dest: original.to_vec(), retry_source: Vec::new(), token: Vec::new(),
+            spaces: [Space::new(), Space::new(), Space::new()],
+            crypto: [Input::new(), Input::new()], crypto_sent: [0; 2], level: 0, confirmed: false, phase: false,
+            sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
+            streams: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
+            max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
+            credit: CONNECTION_WINDOW, out: Vec::new(), draining: false,
+            progress: Instant::now(),
+        };
+        c.handshake(0, &[])?;
+        Some(c)
+    }
+
+    fn peer(&mut self, data: &[u8]) -> Option<()> {
+        let mut r = Reader::new(data);
+        let mut original = false;
+        let mut source = false;
+        let mut retry = self.token.is_empty();
+        let mut uni = 0;
+        let mut uni_data = 0;
+        let mut seen = Vec::new();
+        while r.left() != 0 {
+            let id = r.int()?;
+            if seen.contains(&id) { return None; }
+            seen.push(id);
+            let value = r.field()?;
+            if id == 0 { original = value == self.original; }
+            else if id == 15 { source = value == self.dest.as_slice(); }
+            else if id == 16 {
+                if self.token.is_empty() { return None; }
+                retry = value == self.retry_source.as_slice();
+            }
+            else if id >= 3 && id <= 9 {
+                let mut v = Reader::new(value);
+                let n = v.int()?;
+                if v.left() != 0 { return None; }
+                match id {
+                    3 if n < 1200 => return None,
+                    4 => self.max_data = n,
+                    6 => self.max_stream_data = n,
+                    7 => uni_data = n,
+                    8 => self.max_streams = n,
+                    9 => uni = n,
+                    _ => {}
+                }
+            }
+        }
+        if !retry || !source || !original || uni < 3 || uni_data < 3 || self.max_data < 5 { return None; }
+        // Control stream starts with empty SETTINGS (zero QPACK capacity).
+        // Keep both unidirectional QPACK streams open for the connection.
+        self.out.extend_from_slice(&[10, 2, 3, 0, 4, 0, 10, 6, 1, 2, 10, 10, 1, 3]);
+        self.written = 5;
+        Some(())
+    }
+
+    fn handshake(&mut self, level: usize, bytes: &[u8]) -> Option<()> {
+        let mut output = vec![0; 8192];
+        let mut n = 0;
+        let mut params = 0;
+        let next = ffi::qt_handshake(self.slot, level as u32, bytes, &mut output, &mut n, &mut params);
+        if next < 0 || next > 2 || n > output.len() || params > output.len() - n { return None; }
+        if n > 0 {
+            let mut frames = vec![6];
+            put(&mut frames, self.crypto_sent[level]);
+            self.crypto_sent[level] += n as u64;
+            put(&mut frames, n as u64);
+            frames.extend_from_slice(&output[..n]);
+            self.transmit(level, frames)?;
+        }
+        self.level = next as usize;
+        if next == 2 {
+            self.peer(&output[n..n+params])?;
+            self.sent.retain(|p| p.level != 0);
+        }
+        Some(())
+    }
+
+    fn send(&mut self, level: usize, body: &[u8]) -> Option<u64> {
+        let pn = self.spaces[level].next;
+        // Close before the AEAD usage limit rather than wrapping a key phase.
+        if pn >= (1 << 23) { return None; }
+        self.spaces[level].next += 1;
+        let bytes = packet::seal(self.slot, level, self.phase, pn, &self.dest, &self.local, &self.token, body)?;
+        if self.socket.send(&bytes).ok()? != bytes.len() { return None; }
+        Some(pn)
+    }
+
+    fn transmit(&mut self, level: usize, frames: Vec<u8>) -> Option<()> {
+        let mut body = Vec::new();
+        self.spaces[level].acknowledge(&mut body);
+        if body.len() + frames.len() > 1120 && !body.is_empty() {
+            self.send(level, &body)?;
+            body.clear();
+        }
+        body.extend_from_slice(&frames);
+        let number = self.send(level, &body)?;
+        if !frames.is_empty() {
+            self.sent.push(Sent { level, number, frames, time: Instant::now() });
+        }
+        Some(())
+    }
+
+    fn ack(&mut self, level: usize, r: &mut Reader<'_>, ecn: bool) -> Option<()> {
+        let mut high = r.int()?;
+        if high >= self.spaces[level].next { return None; }
+        r.int()?;
+        let count = r.int()?;
+        if count > 1024 { return None; }
+        for i in 0..=count {
+            let low = high.checked_sub(r.int()?)?;
+            let old = self.sent.len();
+            self.sent.retain(|p| p.level != level || p.number < low || p.number > high);
+            let acked = old - self.sent.len();
+            if acked > 0 {
+                self.pto_ms = 300;
+                if self.cwnd < self.threshold { self.cwnd += acked; }
+                else {
+                    self.growth += acked;
+                    if self.growth >= self.cwnd {
+                        self.growth = 0;
+                        self.cwnd += 1;
+                    }
+                }
+                self.cwnd = self.cwnd.min(1024);
+            }
+            if i < count { high = low.checked_sub(r.int()? + 2)?; }
+        }
+        if ecn { r.int()?; r.int()?; r.int()?; }
+        Some(())
+    }
+
+    fn lost(&mut self, now: Instant) -> Option<()> {
+        if let Some(i) = self.sent.iter().position(|p|
+            now.saturating_duration_since(p.time).as_millis() >= self.pto_ms as u128) {
+            let p = self.sent.remove(i);
+            self.threshold = (self.cwnd / 2).max(2);
+            self.cwnd = self.threshold;
+            self.pto_ms = (self.pto_ms * 2).min(2000);
+            self.transmit(p.level, p.frames)?;
+        }
+        Some(())
+    }
+
+    fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, counts: &mut Counts) -> Option<()> {
+        if id % 4 == 3 {
+            if id / 4 >= 8 || offset + data.len() as u64 > 65536 { return None; }
+            let i = match self.uni.iter().position(|s| s.id == id) {
+                Some(i) => i,
+                None => {
+                    self.uni.push(Uni { id, input: Input::new(), kind: None, settings: false });
+                    self.uni.len() - 1
+                }
+            };
+            let s = &mut self.uni[i];
+            s.input.add(offset, data, fin)?;
+            s.read(&mut self.draining)?;
+            if let Some(kind) = s.kind {
+                if kind <= 3 && self.uni.iter().any(|x| x.id != id && x.kind == Some(kind)) { return None; }
+            }
+            return Some(());
+        }
+        if id % 4 != 0 || id >= self.next { return None; }
+        let Some(i) = self.streams.iter().position(|s| s.id == id) else { return Some(()) };
+        let stream = &mut self.streams[i];
+        if offset + data.len() as u64 > stream.credit { return None; }
+        let before = stream.input.offset;
+        stream.input.add(offset, data, fin)?;
+        self.consumed += stream.input.offset - before;
+        if self.consumed > self.credit { return None; }
+        if self.credit - self.consumed < CONNECTION_WINDOW / 2 {
+            self.credit = self.consumed + CONNECTION_WINDOW;
+            put(&mut self.out, 16);
+            put(&mut self.out, self.credit);
+        }
+        if let Some(code) = stream.read()? {
+            if code < 300 { counts.success += 1; } else { counts.other += 1; }
+            self.streams.swap_remove(i);
+        } else if stream.credit - stream.input.offset < WINDOW / 2 {
+            stream.credit = stream.input.offset + WINDOW;
+            put(&mut self.out, 17);
+            put(&mut self.out, id);
+            put(&mut self.out, stream.credit);
+        }
+        Some(())
+    }
+
+    fn frames(&mut self, level: usize, bytes: &[u8], counts: &mut Counts) -> Option<()> {
+        let mut r = Reader::new(bytes);
+        while r.left() != 0 {
+            let tag = r.int()?;
+            if tag != 0 && tag != 2 && tag != 3 { self.spaces[level].ack = true; }
+            if level != 2 && tag > 3 && tag != 6 { return None; }
+            match tag {
+                0 | 1 => {}
+                2 | 3 => self.ack(level, &mut r, tag == 3)?,
+                4 => {
+                    let id = r.int()?;
+                    r.int()?; r.int()?;
+                    if id % 4 != 0 || id >= self.next { return None; }
+                    if id + 4 == self.next { self.partial = 0; }
+                    if let Some(i) = self.streams.iter().position(|s| s.id == id) {
+                        self.streams.swap_remove(i);
+                        counts.errors += 1;
+                    }
+                }
+                5 | 17 | 21 => { r.int()?; r.int()?; }
+                6 => {
+                    let offset = r.int()?;
+                    let data = r.field()?;
+                    if level < 2 && level == self.level {
+                        if offset + data.len() as u64 > 65536 { return None; }
+                        let input = &mut self.crypto[level];
+                        input.add(offset, data, false)?;
+                        if !input.data.is_empty() {
+                            let contiguous = std::mem::take(&mut input.data);
+                            self.handshake(level, &contiguous)?;
+                        }
+                    }
+                }
+                7 => { r.field()?; }
+                8..=15 => {
+                    let id = r.int()?;
+                    let offset = if tag & 4 != 0 { r.int()? } else { 0 };
+                    let data = if tag & 2 != 0 { r.field()? } else { r.take(r.left())? };
+                    self.stream(id, offset, data, tag & 1 != 0, counts)?;
+                }
+                16 => self.max_data = self.max_data.max(r.int()?),
+                18 => self.max_streams = self.max_streams.max(r.int()?),
+                19 | 20 | 22 | 23 => { r.int()?; }
+                24 => {
+                    let sequence = r.int()?;
+                    let retire = r.int()?;
+                    let n = r.byte()? as usize;
+                    if n == 0 || n > 20 || retire > sequence { return None; }
+                    let cid = r.take(n)?;
+                    r.take(16)?;
+                    if retire > 0 { self.dest = cid.to_vec(); }
+                }
+                26 => {
+                    self.out.push(27);
+                    self.out.extend_from_slice(r.take(8)?);
+                }
+                27 => { r.take(8)?; }
+                30 => {
+                    self.confirmed = true;
+                    self.sent.retain(|p| p.level == 2);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn retry(&mut self, bytes: &[u8]) -> Option<()> {
+        if self.level != 0 || self.spaces[0].expected() != 0 || !self.token.is_empty() { return None; }
+        let mut r = Reader::new(bytes);
+        r.byte()?;
+        if r.take(4)? != [0,0,0,1] { return None; }
+        let n = r.byte()? as usize;
+        if r.take(n)? != self.local { return None; }
+        let n = r.byte()? as usize;
+        if n > 20 { return None; }
+        let cid = r.take(n)?;
+        if cid == self.original || r.left() <= 16 || r.left() > 1024 { return None; }
+        let token = r.take(r.left() - 16)?;
+        let mut pseudo = vec![self.original.len() as u8];
+        pseudo.extend_from_slice(&self.original);
+        pseudo.extend_from_slice(bytes);
+        if !ffi::qt_retry(self.slot, &pseudo, cid) { return None; }
+        self.token = token.to_vec();
+        self.retry_source = cid.to_vec();
+        self.dest = cid.to_vec();
+        // The ClientHello must be identical. Never reset the packet number.
+        let initial = self.sent.pop()?;
+        self.transmit(0, initial.frames)
+    }
+
+    fn receive(&mut self, bytes: &mut [u8], counts: &mut Counts, now: Instant) -> Option<()> {
+        if !bytes.is_empty() && bytes[0] & 0xf0 == 0xf0 {
+            let _ = self.retry(bytes);
+            return Some(());
+        }
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let Some(h) = packet::header(&bytes[pos..], &self.local) else { break };
+            let level = h.level;
+            let part = &mut bytes[pos..pos+h.size];
+            pos += h.size;
+            if level > self.level || level == 0 && self.level == 2 || level < 2 && self.confirmed { continue; }
+            let expected = self.spaces[level].expected();
+            let Some((pn, head)) = packet::open(self.slot, &h, &mut self.phase, expected, part) else { continue };
+            if level == 0 && expected == 0 { self.dest = h.source; }
+            else if level < 2 && self.dest != h.source { continue; }
+            if !self.spaces[level].received(pn) {
+                self.spaces[level].ack = true;
+                continue;
+            }
+            self.progress = now;
+            self.frames(level, &part[head..h.size-16], counts)?;
+        }
+        Some(())
+    }
+
+    fn fill(&mut self, worker: &mut Worker<'_>, keep: bool) -> Option<()> {
+        if self.level != 2 { return Some(()); }
+        if self.draining && self.reserved && self.next != 0 {
+            // GOAWAY before the peer increased MAX_STREAMS. This ticket
+            // never reached the wire and can go to a fresh connection.
+            self.reserved = false;
+            worker.budget.left += 1;
+            worker.budget.exhausted = false;
+        }
+        let request = worker.request;
+        let size = request.len() as u64;
+        if size > self.max_stream_data { return None; }
+        while self.sent.len() < self.cwnd {
+            // Reserve the budget and peer credit once, even when a long
+            // request spans packets. Only the last stream can be partial.
+            while self.out.len() + 20 < PAYLOAD {
+                if self.partial == 0 {
+                    if self.draining || self.streams.len() >= worker.budget.pool.parallel as usize
+                        || self.next / 4 >= self.max_streams || self.next >= (1u64 << 62)
+                        || self.written + size > self.max_data { break; }
+                    if !self.reserved && (!keep || !worker.budget.take()) { break; }
+                    self.reserved = false;
+                    self.streams.push(Response::new(self.next, WINDOW));
+                    self.next += 4;
+                    self.written += size;
+                }
+                let start = self.partial;
+                let end = request.len().min(start + PAYLOAD - self.out.len() - 20);
+                let fin = end == request.len();
+                self.out.push(10 | if start == 0 { 0 } else { 4 } | if fin { 1 } else { 0 });
+                put(&mut self.out, self.next - 4);
+                if start != 0 { put(&mut self.out, start as u64); }
+                put(&mut self.out, (end - start) as u64);
+                self.out.extend_from_slice(&request[start..end]);
+                self.partial = if fin { 0 } else { end };
+            }
+            if self.out.is_empty() { break; }
+            let frames = std::mem::take(&mut self.out);
+            self.transmit(2, frames)?;
+        }
+        // MAX_STREAMS can arrive after the last response FIN. Hold one
+        // request ticket while waiting for credit instead of reconnecting.
+        if self.streams.is_empty() && !self.reserved && keep && !self.draining {
+            self.reserved = worker.budget.take();
+        }
+        Some(())
+    }
+
+    fn outstanding(&self) -> u32 {
+        self.streams.len() as u32 + self.reserved as u32
+    }
+
+    fn ready(&mut self, worker: &mut Worker<'_>, keep: bool) -> Option<()> {
+        for _ in 0..16 {
+            match self.socket.recv(&mut worker.buf) {
+                Ok(n) => self.receive(&mut worker.buf[..n], &mut worker.counts, worker.now)?,
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted => break,
+                    _ => return None,
+                }
+            }
+        }
+        self.fill(worker, keep)?;
+        for i in 0..3 {
+            if self.spaces[i].ack && !(i == 0 && self.level == 2) && !(i < 2 && self.confirmed) {
+                self.transmit(i, Vec::new())?;
+            }
+        }
+        Some(())
+    }
+}
+
+impl Client for Connection {
+    fn start(ep: u32, slot: u32, _tls: bool, addr: SocketAddr, _request: &[u8]) -> Option<Self> {
+        Self::connect(ep, slot, addr)
+    }
+
+    fn event(&mut self, worker: &mut Worker<'_>, _slot: u32, _readable: bool, keep: bool) -> bool {
+        if self.ready(worker, keep).is_none() {
+            worker.counts.errors += self.outstanding() as u64;
+            return false;
+        }
+        self.outstanding() != 0
+    }
+
+    fn timeout(&mut self, now: Instant) -> u32 {
+        if now.duration_since(self.progress).as_secs() >= 5 || self.lost(now).is_none() {
+            self.outstanding()
+        } else { 0 }
+    }
+
+    fn extra_streams(&self) -> usize { 0 }
+}

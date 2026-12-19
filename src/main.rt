@@ -2,6 +2,7 @@
 #![targets("x86_64-linux")]
 
 mod epoll;
+mod quic;
 mod tls;
 mod schedule;
 mod http;
@@ -18,10 +19,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn usage() -> ! {
-    eprintln!("Usage: rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]");
-    eprintln!("       rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] -d DURATION IP:PORT /path [CONCURRENCY]");
+    eprintln!("Usage: rthb [-t THREADS] [--tls] [--http2 | --h2c | --http3] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]");
+    eprintln!("       rthb [-t THREADS] [--tls] [--http2 | --h2c | --http3] [-p STREAMS] [--disable-keep-alive] -d DURATION IP:PORT /path [CONCURRENCY]");
     eprintln!("  -d, --duration DURATION   positive integer with ms, s (default), m or h");
     eprintln!("  --tls [--server-name DNS] [--cacert FILE] [--tls-resume]   HTTPS (use --http2 for h2)");
+    eprintln!("  --http3   QUIC v1 over UDP with TLS 1.3 (supports --server-name, --cacert and -p)");
     std::process::exit(2)
 }
 
@@ -147,6 +149,7 @@ struct Work {
     parallel: u32,
     coalesce: bool,
     tls: bool,
+    http3: bool,
 }
 
 struct Budget<'a> {
@@ -192,7 +195,7 @@ trait Client {
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, readable: bool, keep: bool) -> bool;
     // Only HTTP/1.1 queues follow-up requests.
     fn flush(&mut self, _worker: &mut Worker<'_>, _slot: u32) -> bool { unreachable!() }
-    fn timeout(&self, now: Instant) -> u32;
+    fn timeout(&mut self, now: Instant) -> u32;
     fn extra_streams(&self) -> usize;
 }
 
@@ -233,7 +236,7 @@ impl Client for Connection {
 
     fn extra_streams(&self) -> usize { 0 }
 
-    fn timeout(&self, now: Instant) -> u32 {
+    fn timeout(&mut self, now: Instant) -> u32 {
         if now.duration_since(self.last_progress).as_secs() >= 5 { 1 } else { 0 }
     }
 }
@@ -248,7 +251,9 @@ fn run(ep: u32, addr: SocketAddr, request: &[u8], work: &Work, limit: u32, keep_
         sends: Vec::new(),
         defer: false,
     };
-    if work.parallel > 0 {
+    if work.http3 {
+        drive::<quic::Connection>(&mut worker, addr, limit, keep_alive, deadline);
+    } else if work.parallel > 0 {
         drive::<h2::Connection>(&mut worker, addr, limit, keep_alive, deadline);
     } else {
         drive::<Connection>(&mut worker, addr, limit, keep_alive, deadline);
@@ -354,7 +359,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
             } else {
                 continue;
             }
-            // Dropping the sole TcpStream closes the fd and removes it from epoll.
+            // Dropping the socket closes the fd and removes it from epoll.
             slots[id] = None;
             free.push(id);
         }
@@ -370,7 +375,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         if now.duration_since(sweep).as_millis() >= 50 {
             sweep = now;
             for id in 0..slots.len() {
-                let lost = match &slots[id] {
+                let lost = match &mut slots[id] {
                     Some(conn) => conn.timeout(now),
                     None => 0,
                 };
@@ -392,7 +397,7 @@ fn poller() -> std::os::fd::OwnedFd {
 }
 
 fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Option<Duration>, limit: u32,
-             keep_alive: bool, workers: u32, parallel: u32, tls: bool) -> (Counts, f64) {
+             keep_alive: bool, workers: u32, parallel: u32, tls: bool, http3: bool) -> (Counts, f64) {
     // Smaller runs use finer-grained reservations to keep workers occupied.
     let batch = schedule::batch_size(count.unwrap_or(limit), limit, workers);
     let pool = Work {
@@ -401,7 +406,8 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         batch,
         parallel,
         tls,
-        coalesce: workers > 1 && parallel > 1,
+        http3,
+        coalesce: !http3 && workers > 1 && parallel > 1,
     };
     let work = &pool;
     let stop = OnceLock::new();
@@ -455,6 +461,7 @@ fn main() {
     let mut threads = None;
     let mut h2c = false;
     let mut http2 = false;
+    let mut http3 = false;
     let mut tls = false;
     let mut resume = false;
     let mut name = None;
@@ -472,6 +479,9 @@ fn main() {
         } else if arg == "--h2c" || arg == "--http2" {
             http2 = true;
             if arg == "--h2c" { h2c = true; }
+        } else if arg == "--http3" {
+            http3 = true;
+            tls = true;
         } else if arg == "--tls" {
             tls = true;
         } else if arg == "--tls-resume" {
@@ -526,10 +536,11 @@ fn main() {
     if count == Some(0) || limit == 0 || !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) {
         usage();
     }
-    if !http2 && parallel.is_some() || !keep_alive && parallel.unwrap_or(1) > 1 {
+    if http3 && (http2 || resume) { usage(); }
+    if !http2 && !http3 && parallel.is_some() || !keep_alive && parallel.unwrap_or(1) > 1 {
         usage();
     }
-    let streams = if http2 { parallel.unwrap_or(1) } else { 0 };
+    let streams = if http2 || http3 { parallel.unwrap_or(1) } else { 0 };
     if tls && h2c || !tls && (resume || name.is_some() || ca.is_some()) { usage(); }
     let authority = match &name {
         Some(host) => format!("{}:{}", host, addr.port()),
@@ -542,7 +553,14 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let request = if http2 {
+    let request = if http3 {
+        let encoded = quic::request(&authority, path);
+        if encoded.len() > 65536 {
+            eprintln!("HTTP/3 request headers exceed 65536 bytes");
+            std::process::exit(2);
+        }
+        encoded
+    } else if http2 {
         hpack::request(&authority, path, tls)
     } else {
         let connection = if keep_alive { "keep-alive" } else { "close" };
@@ -550,7 +568,7 @@ fn main() {
     };
     let limit = limit.min(count.unwrap_or(limit));
     let workers = threads.min(limit);
-    let (counts, elapsed) = benchmark(addr, &request, count, duration, limit, keep_alive, workers, streams, tls);
+    let (counts, elapsed) = benchmark(addr, &request, count, duration, limit, keep_alive, workers, streams, tls, http3);
     let total = counts.success + counts.other + counts.errors;
     println!("requests={} 2xx={} other={} io_errors={}", total, counts.success, counts.other, counts.errors);
     if resume {

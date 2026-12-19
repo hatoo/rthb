@@ -1,0 +1,31 @@
+// RFC 9204 Appendix A, all static :status entries.
+#![dialect(Rattle)]
+
+#[inline]
+#[total]
+pub(super) fn indexed(index: u16) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
+    ensures low { index < 24 → result ≡ None }
+    ensures gap { 28 < index → index < 63 → result ≡ None }
+    ensures high { 71 < index → result ≡ None }
+    ensures hints { index ≡ 24 → result ≡ Some 103 }
+    ensures ok { index ≡ 25 → result ≡ Some 200 }
+    ensures cached { index ≡ 26 → result ≡ Some 304 }
+    ensures missing { index ≡ 27 → result ≡ Some 404 }
+    ensures unavailable { index ≡ 28 → result ≡ Some 503 }
+    ensures interim { index ≡ 63 → result ≡ Some 100 }
+    ensures empty { index ≡ 64 → result ≡ Some 204 }
+    ensures partial { index ≡ 65 → result ≡ Some 206 }
+    ensures redirect { index ≡ 66 → result ≡ Some 302 }
+    ensures bad { index ≡ 67 → result ≡ Some 400 }
+    ensures forbidden { index ≡ 68 → result ≡ Some 403 }
+    ensures misdirected { index ≡ 69 → result ≡ Some 421 }
+    ensures early { index ≡ 70 → result ≡ Some 425 }
+    ensures error { index ≡ 71 → result ≡ Some 500 }
+{
+    if index >= 24 && index <= 28 {
+        return Some([103, 200, 304, 404, 503][(index - 24) as usize]);
+    }
+    if index < 63 || index > 71 { return None; }
+    Some([100, 204, 206, 302, 400, 403, 421, 425, 500][(index - 63) as usize])
+}

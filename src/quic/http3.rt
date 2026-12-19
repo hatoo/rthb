@@ -1,0 +1,155 @@
+// HTTP/3 GET and static-table QPACK (RFC 9114 and RFC 9204).
+use super::qpack;
+use super::wire::{put, Input, Reader};
+
+fn string(out: &mut Vec<u8>, value: &str) {
+    let mut len = value.len();
+    if len < 127 { out.push(len as u8); }
+    else {
+        out.push(127);
+        len -= 127;
+        while len >= 128 {
+            out.push(128 | (len as u8 & 127));
+            len >>= 7;
+        }
+        out.push(len as u8);
+    }
+    out.extend_from_slice(value.as_bytes());
+}
+
+pub(crate) fn request(authority: &str, path: &str) -> Vec<u8> {
+    // Zero Required Insert Count and Base. GET=17, https=23, :authority=0.
+    let mut fields = vec![0, 0, 0xd1, 0xd7, 0x50];
+    string(&mut fields, authority);
+    if path == "/" { fields.push(0xc1); }
+    else { fields.push(0x51); string(&mut fields, path); }
+    let mut out = vec![1];
+    put(&mut out, fields.len() as u64);
+    out.extend_from_slice(&fields);
+    out
+}
+
+fn status(block: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(block);
+    if r.take(2)? != [0, 0] { return None; }
+    let tag = r.byte()?;
+    if tag >= 0xc0 {
+        let index = if tag == 255 { 63 + r.byte()? as u16 } else { (tag & 63) as u16 };
+        return qpack::indexed(index);
+    }
+    if tag & 0xd0 == 0x50 && tag & 15 == 15 {
+        let idx = 15 + r.byte()? as u32;
+        if !(24..=28).contains(&idx) && !(63..=71).contains(&idx) { return None; }
+    } else if tag & 0xe0 == 0x20 {
+        let mut len = (tag & 7) as usize;
+        if len == 7 { len += r.byte()? as usize; }
+        let name = r.take(len)?;
+        if tag & 8 == 0 {
+            if name != b":status" { return None; }
+        } else if name != b"\xb8\x84\x8d\x36\xa3" { return None; }
+    } else { return None; }
+    // QPACK uses the same value encoding and Huffman table as HPACK.
+    let prefix = r.byte()?;
+    let n = (prefix & 127) as usize;
+    if n > 3 { return None; }
+    let mut literal = [0x08, prefix, 0, 0, 0];
+    literal[2..2+n].copy_from_slice(r.take(n)?);
+    crate::hpack::status(&literal[..2+n])
+}
+
+pub(super) struct Response {
+    pub id: u64,
+    pub input: Input,
+    pub credit: u64,
+    skip: u64,
+    code: u32,
+    trailers: bool,
+}
+
+impl Response {
+    pub fn new(id: u64, credit: u64) -> Self {
+        Response { id, input: Input::new(), credit, skip: 0, code: 0, trailers: false }
+    }
+
+    pub fn read(&mut self) -> Option<Option<u32>> {
+        let mut r = Reader::new(&self.input.data);
+        let mut used = 0;
+        while r.left() > 0 {
+            if self.skip != 0 {
+                let n = self.skip.min(r.left() as u64);
+                r.take(n as usize)?;
+                self.skip -= n;
+            } else {
+                let Some(kind) = r.int() else { break };
+                let Some(len) = r.int() else { break };
+                match kind {
+                    1 => {
+                        if len > 65536 || self.trailers { return None; }
+                        let Some(block) = r.take(len as usize) else { break };
+                        if self.code == 0 {
+                            let code = status(block)?;
+                            if code >= 200 { self.code = code; }
+                        } else { self.trailers = true; }
+                    }
+                    0 if self.code == 0 || self.trailers => return None,
+                    2..=9 => return None,
+                    _ => self.skip = len,
+                }
+            }
+            used = r.pos;
+        }
+        self.input.discard(used);
+        if !self.input.finished() { return Some(None); }
+        if self.skip != 0 || !self.input.data.is_empty() || self.code == 0 { return None; }
+        Some(Some(self.code))
+    }
+}
+
+pub(super) struct Uni {
+    pub id: u64,
+    pub input: Input,
+    pub kind: Option<u64>,
+    pub settings: bool,
+}
+
+impl Uni {
+    pub fn read(&mut self, draining: &mut bool) -> Option<()> {
+        let mut r = Reader::new(&self.input.data);
+        if self.kind.is_none() { self.kind = r.int(); }
+        let Some(kind) = self.kind else { return Some(()) };
+        if kind <= 3 && self.input.finished() { return None; }
+        if kind == 1 { return None; } // No push credit.
+        if kind != 0 {
+            // QPACK capacity is zero. Only a Set Capacity(0) is valid.
+            if kind == 2 && r.take(r.left())?.iter().any(|&b| b != 0x20) { return None; }
+            if kind == 3 && r.left() != 0 { return None; }
+            self.input.data.clear();
+            return Some(());
+        }
+        let mut used = r.pos;
+        while r.left() > 0 {
+            let Some(ty) = r.int() else { break };
+            let Some(body) = r.field() else { break };
+            if !self.settings {
+                if ty != 4 { return None; }
+                let mut fields = Reader::new(body);
+                let mut ids = Vec::new();
+                while fields.left() > 0 {
+                    let id = fields.int()?;
+                    if (2..=5).contains(&id) || ids.contains(&id) || ids.len() >= 256 { return None; }
+                    ids.push(id);
+                    fields.int()?;
+                }
+                self.settings = true;
+            } else if ty == 7 {
+                let mut go = Reader::new(body);
+                if go.int()? % 4 != 0 || go.left() != 0 { return None; }
+                *draining = true;
+            } else if ty <= 9 || ty == 13 { return None; }
+            used = r.pos;
+        }
+        self.input.discard(used);
+        if self.input.data.len() > 65536 { return None; }
+        Some(())
+    }
+}

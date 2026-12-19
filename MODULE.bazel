@@ -6,3 +6,6 @@ local_path_override(
     module_name = "rattle",
     path = "/home/hatoo/rattle/rattle",
 )
+
+openssl = use_repo_rule("//:openssl.bzl", "openssl")
+openssl(name = "openssl")

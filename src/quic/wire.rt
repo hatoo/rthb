@@ -1,0 +1,91 @@
+// QUIC variable-length integers (RFC 9000 section 16).
+pub(super) fn put(out: &mut Vec<u8>, n: u64) {
+    if n < 64 { out.push(n as u8); }
+    else if n < 16384 { out.extend_from_slice(&((n as u16) | 0x4000).to_be_bytes()); }
+    else if n < 1073741824 { out.extend_from_slice(&((n as u32) | 0x80000000).to_be_bytes()); }
+    else { out.extend_from_slice(&(n | 0xc000000000000000).to_be_bytes()); }
+}
+
+pub(super) struct Reader<'a> {
+    pub bytes: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self { Reader { bytes, pos: 0 } }
+    pub fn left(&self) -> usize { self.bytes.len() - self.pos }
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.left() { return None; }
+        self.pos += n;
+        Some(&self.bytes[self.pos - n..self.pos])
+    }
+    pub fn byte(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
+    pub fn int(&mut self) -> Option<u64> {
+        let first = self.byte()?;
+        let mut n = (first & 63) as u64;
+        for &b in self.take((1usize << (first >> 6)) - 1)? { n = n * 256 + b as u64; }
+        Some(n)
+    }
+    pub fn field(&mut self) -> Option<&'a [u8]> {
+        let n = self.int()?;
+        self.take(n as usize)
+    }
+}
+
+// Merge overlapping retransmissions. Only contiguous bytes enter TLS or HTTP.
+struct Piece { start: u64, bytes: Vec<u8> }
+
+pub(super) struct Input {
+    pub offset: u64,
+    pub data: Vec<u8>,
+    end: Option<u64>,
+    gaps: Vec<Piece>,
+}
+
+impl Input {
+    pub fn new() -> Self {
+        Input { offset: 0, data: Vec::new(), end: None, gaps: Vec::new() }
+    }
+
+    fn append(&mut self, start: u64, bytes: &[u8]) {
+        let skip = (self.offset - start) as usize;
+        if skip < bytes.len() {
+            self.data.extend_from_slice(&bytes[skip..]);
+            self.offset = start + bytes.len() as u64;
+        }
+    }
+
+    pub fn add(&mut self, start: u64, bytes: &[u8], fin: bool) -> Option<()> {
+        let end = start + bytes.len() as u64;
+        if let Some(size) = self.end {
+            if end > size || fin && end != size { return None; }
+        }
+        if fin {
+            if end < self.offset { return None; }
+            self.end = Some(end);
+        }
+        if start > self.offset {
+            if self.gaps.len() >= 256 || start - self.offset > 4194304 { return None; }
+            self.gaps.push(Piece { start, bytes: bytes.to_vec() });
+            return Some(());
+        }
+        self.append(start, bytes);
+        while let Some(i) = self.gaps.iter().position(|x| x.start <= self.offset) {
+            let piece = self.gaps.swap_remove(i);
+            self.append(piece.start, &piece.bytes);
+        }
+        if let Some(size) = self.end {
+            if self.offset > size { return None; }
+        }
+        Some(())
+    }
+
+    pub fn finished(&self) -> bool { self.end == Some(self.offset) }
+
+    pub fn discard(&mut self, n: usize) {
+        if n > 0 {
+            self.data.copy_within(n.., 0);
+            self.data.truncate(self.data.len() - n);
+        }
+    }
+}

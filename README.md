@@ -1,11 +1,13 @@
 # rthb
 
-Rattle で書いた HTTP/1.1 と HTTP/2 の GET ベンチマーカー。どちらも平文と TLS に対応しています。x86_64 Linux 向けです。
+Rattle で書いた HTTP/1.1、HTTP/2、HTTP/3 の GET ベンチマーカー。HTTP/1.1 と HTTP/2 は平文と TLS、HTTP/3 は QUIC v1 と TLS 1.3 に対応しています。x86_64 Linux 向けです。
 
 ## ビルドと実行
 
 `MODULE.bazel` で指定した `/home/hatoo/rattle/rattle` のビルド済みコンパイラと標準ライブラリを使います。
-Bazel 9.3.1 または Bazelisk と、OpenSSL の開発パッケージ（Ubuntu では `libssl-dev`）が必要です。OpenSSL 3.0 で動作確認しています。初回は依存関係の取得と標準ライブラリの検証に時間がかかります。
+Bazel 9.3.1 または Bazelisk、C コンパイラ、Make、Perl が必要です。初回は依存関係の取得と標準ライブラリの検証に時間がかかります。
+[openssl.bzl](openssl.bzl) は SHA-256 を固定した OpenSSL 3.5.10 のソースを取得し、`no-quic` でビルドして静的リンクします。
+システムの OpenSSL は変更しません。標準の証明書ディレクトリは `/etc/ssl` です。
 
 ```sh
 bazel build //:rthb
@@ -22,7 +24,7 @@ bazel build //:rthb
 
 ## 計測方法
 
-`rthb [-t THREADS] [--tls] [--http2 | --h2c] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]`
+`rthb [-t THREADS] [--tls] [--http2 | --h2c | --http3] [-p STREAMS] [--disable-keep-alive] IP:PORT /path COUNT [CONCURRENCY]`
 
 上の例では合計 100 件を最大 8 接続で送ります。件数と同時接続数には正の整数を指定します。
 IPv6 は `[::1]:8000` のように指定します。パスにはクエリを含められます。
@@ -58,8 +60,29 @@ TCP 接続を毎回作り直す場合でも、次の例では同じワーカー�
 各ワーカーは同じ実行内で最大 64 件のセッションを保持します。サーバーが再開を受け入れなければ通常のハンドシェイクを行います。
 既存の TCP 接続を使い続ける Keep-Alive とは独立した設定です。0-RTT は使いません。
 
-[OpenSSL の呼び出し](tls.c) に使う [6 個の外部関数](src/tls.rt) の契約を証明の前提にしています。
+[TCP 用 TLS](tls.c) の 6 関数と [QUIC 用の暗号・TLS 処理](quic_tls.c) の 7 関数の契約を証明の前提にしています。
 前提の一覧はビルド後の `bazel-bin/rthb.verdict.axioms` で確認できます。C コード、OpenSSL、リンク後の実行ファイル全体は証明対象外です。
+
+### HTTP/3
+
+`--http3` は UDP で QUIC v1 に直接接続します。接続先には HTTP/3 を提供する UDP ポートを指定してください。
+TLS 1.3 と ALPN `h3` を使用し、証明書を検証します。`--tls` は省略できます。`--server-name` と `--cacert` は HTTPS と共通です。
+
+```sh
+# 合計 1 万件を 8 接続で送信し、各接続で同時に最大 16 ストリームを使う
+./bazel-bin/rthb --http3 --cacert ca.pem --server-name localhost -p 16 127.0.0.1:8443 / 10000 8
+
+# 4 スレッド、100 接続、各 100 ストリーム、10 秒間
+./bazel-bin/rthb --http3 --cacert ca.pem --server-name localhost -t 4 -p 100 -d 10s 127.0.0.1:8443 / 100
+```
+
+- `-p` の既定は 1 です。相手が通知したストリーム数の上限も適用します。`--disable-keep-alive` では 1 接続につき 1 件だけ送信し、`-p` は 1 のみ指定できます。
+- 各接続は UDP ソケットを 1 個使用します。nginx の `worker_connections` は同時ストリーム分も見込んで設定してください。
+- [QUIC](src/quic.rt) の送受信、[パケット番号と ACK](src/quic/packet.rt)、[ストリーム再構成](src/quic/wire.rt)、[HTTP/3 と QPACK](src/quic/http3.rt) は Rattle で実装しています。TLS ハンドシェイクには [OpenSSL の外部レコード用コールバック](https://docs.openssl.org/3.5/man3/SSL_set_quic_tls_cbs/) を使います。
+- QUIC Retry、相手からの鍵更新、受信ウィンドウ更新、タイマーによる再送に対応します。輻輳制御と損失回復は簡易実装です。パケットの再送では同じストリーム ID とオフセットを使います。
+- 応答は最終 `:status` を読み、FIN までのデータが揃った時点で完了と判定します。本文の内容、Content-Length、他のフィールドの妥当性は検証しません。[静的テーブルのステータス変換](src/quic/qpack.rt) は [RFC 9204 付録 A](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A) の 14 件とそれ以外のインデックスの拒否を関数単位で証明しています。QUIC と HTTP/3 全体の仕様適合性は証明対象外です。
+- ベンチマーク向けの実装です。暗号スイートは `TLS_AES_128_GCM_SHA256`、QPACK の動的テーブル容量は 0 です。送信する HEADERS フレームと受信するヘッダーブロックの上限は各 64 KiB です。送信には相手の初期ストリーム送信枠も必要です。
+- 0-RTT、`--tls-resume`、接続移行、サーバープッシュ、Alt-Svc 探索、HTTP/2 へのフォールバックには対応していません。`--http2` や `--h2c` との併用はできません。
 
 ### 時間を指定する
 
@@ -168,7 +191,7 @@ HTTP/1.1、単一ワーカー、1 接続 1 ストリームの場合はこの待�
 
 #### 時間と接続数の計算の検証範囲
 
-[スケジュール計算](src/schedule.rt) では、HTTP/1.1 と h2c が共用する次の処理を検証しています。
+[スケジュール計算](src/schedule.rt) では、各プロトコルが共用する次の処理を検証しています。
 
 - 時間の数値と倍率の積が正の 64 ビット符号なし整数に収まるときだけ、ミリ秒への換算に成功します。
 - 時間指定時の epoll 待機は残りの整数ミリ秒と 50 ms の小さい方です。HTTP/2 の応答をまとめるための待機は、計算時点の残り時間以上になる場合は省略します。
@@ -220,7 +243,9 @@ HTTP/1.0 の応答では明示的に Keep-Alive が指定された場合のみ�
 `python3 tests/h2c.py` ではローカルのテストサーバーで HTTP/2 の多重化、応答順の入れ替え、ヘッダーの分割、PING、GOAWAY、RST_STREAM を確認できます。
 `python3 tests/tls.py` は `openssl` コマンドで一時証明書を生成し、HTTPS、HTTP/2 の多重化、SNI、ALPN、証明書エラーをローカルで確認します。
 
-`python3 tests/duration.py` で両プロトコルの時間指定、未完了リクエストの扱い、引数エラーを確認できます。
+`python3 tests/http3.py` は `http_v3_module` を組み込んだ nginx と `openssl` コマンドを使います。ローカルの UDP ポートで HTTP/3 の多重化、Retry、パケット欠落時の再送、長いパス、大きい応答、証明書エラーを確認します。
+
+`python3 tests/duration.py` で HTTP/1.1 と h2cの時間指定、未完了リクエストの扱い、引数エラーを確認できます。
 
 ## wrk との比較
 

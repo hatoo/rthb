@@ -3,14 +3,21 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 cc_library(
     name = "tls_c",
-    srcs = ["tls.c"],
+    srcs = ["tls.c", "quic_tls.c"],
     copts = ["-O3"],
-    linkopts = ["-lssl", "-lcrypto"],
+    deps = ["@openssl//:ssl"],
 )
 
 rattle_binary(
     name = "rthb",
     axioms = [
+        "rthb::quic::ffi::qt_random",
+        "rthb::quic::ffi::qt_retry",
+        "rthb::quic::ffi::qt_new",
+        "rthb::quic::ffi::qt_free",
+        "rthb::quic::ffi::qt_handshake",
+        "rthb::quic::ffi::qt_aead",
+        "rthb::quic::ffi::qt_mask",
         "rthb::tls::ffi::rthb_tls_init",
         "rthb::tls::ffi::rthb_tls_new",
         "rthb::tls::ffi::rthb_tls_connect",
