@@ -83,6 +83,22 @@ with timed(["-d", "200ms", "-t", "3"], (7, 0, 0), 7) as server:
 for sock in peers:
     sock.close()
 
+# Two workers at the 32-socket batching threshold. Each connection must
+# wait for its own response body before sending its next keep-alive GET.
+with timed(["-d", "200ms", "-t", "2"], (64, 0, 0), 64) as server:
+    peers = [server.accept()[0] for _ in range(64)]
+    for sock in peers:
+        sock.settimeout(1)
+        request(sock)
+        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+    assert not select.select(peers, [], [], 0.01)[0]
+    for sock in peers:
+        sock.sendall(b"b")
+    for sock in peers:
+        request(sock)
+for sock in peers:
+    sock.close()
+
 # A silent server should not extend the run to the five-second I/O timeout.
 with timed(["-d", "200ms", "--disable-keep-alive"], (0, 0, 0)) as server:
     conn, _ = server.accept()

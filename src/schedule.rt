@@ -42,6 +42,17 @@ pub(super) fn poll_budget(previous: u32, ready: usize) -> u32
     if ready == 0 { previous.min(8).saturating_sub(4) } else { previous.min(7) + 1 }
 }
 
+// A worker with few live keep-alive sockets should wake on the first reply.
+#[inline]
+#[total]
+pub(super) fn http1_coalesce_target(slots: usize, free: usize) -> usize
+    ensures sparse { slots < free + 32 → result ≡ 0 }
+    ensures busy { free + 32 ≤ slots → result ≡ 64 }
+    ensures bounded { result ≤ 64 }
+{
+    if slots.saturating_sub(free) >= 32 { 64 } else { 0 }
+}
+
 // Even at low multiplexing, a brief pause after an empty poll lets
 // several connections become readable together. Preserve the original
 // one-microsecond-per-stream policy above 128 extra streams.
@@ -59,17 +70,19 @@ pub(super) fn coalesce_target(extra: usize) -> usize
     (extra * 4).max(64).min(128)
 }
 
-// Let UDP datagrams accumulate only under high concurrency. Keep the
-// pause short even for large batches to limit receive queue pressure.
+// Even two sockets with 32 streams each can benefit from batching.
+// Keep the pause short to limit UDP receive queue pressure.
 #[inline]
 #[total]
-pub(super) fn quic_coalesce_target(extra: usize) -> usize
-    ensures sparse { extra < 128 → result ≡ 0 }
+pub(super) fn quic_coalesce_target(extra: usize, sockets: usize) -> usize
+    ensures sparse { extra < 32 → result ≡ 0 }
+    ensures single { sockets < 2 → extra < 128 → result ≡ 0 }
+    ensures shared { 2 ≤ sockets → 32 ≤ extra → extra < 128 → result ≡ 64 }
     ensures busy { 128 ≤ extra → extra < 1000 → result ≡ 64 }
     ensures dense { 1000 ≤ extra → result ≡ 512 }
 {
     if extra >= 1000 { return 512; }
-    if extra >= 128 { 64 } else { 0 }
+    if extra >= 128 || (sockets >= 2 && extra >= 32) { 64 } else { 0 }
 }
 
 // Zero means skip coalescing. The deadline is measured in nanoseconds,

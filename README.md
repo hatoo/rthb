@@ -187,8 +187,11 @@ During sustained activity it can retry once before waiting. This limits CPU usag
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
-For HTTP/1.1 over TLS, when epoll returns at least 8 events at once, the worker finishes reading the batch before sending the next GET on each connection.
+For HTTP/1.1 over TLS and multi-worker plain HTTP/1.1 with Keep-Alive, the worker processes the reads in a batch of 8 or more epoll events before sending the next GET on each connection.
 It always waits for the response to finish before sending another request on the same connection.
+With plain HTTP/1.1 and Keep-Alive, a worker in a multi-worker run can also pause for 64 µs on the first empty poll after a batch if it has at least 32 occupied connection slots.
+This gives more sockets time to become readable together.
+
 For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
@@ -204,11 +207,11 @@ To calculate the wait time, each worker counts active streams across its connect
 | 0–11 | No wait | No wait |
 | 12–16 | 64 µs | No wait |
 | 17–31 | 4 µs per additional stream | No wait |
-| 32–127 | 128 µs | No wait |
+| 32–127 | 128 µs | 64 µs with at least two occupied sockets per worker, otherwise no wait |
 | 128–999 | 1 µs per additional stream | 64 µs |
 | 1,000 or more | 1 ms | 512 µs |
 
-The wait does not apply to HTTP/1.1, single-worker runs, or runs with one stream per connection.
+The HTTP/2 and HTTP/3 waits in the table do not apply to single-worker runs or runs with one stream per connection.
 OS scheduling can extend the wait. Batching favors throughput and may delay processing of individual responses.
 
 #### What the timing and connection allocation proofs cover
@@ -217,6 +220,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
+- The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.

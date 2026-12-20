@@ -181,6 +181,13 @@ http {{
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")
+            # Compare 30 and 32 extra streams across two sockets per worker
+            # with 32 on one socket. Finish with a partial batch.
+            for connections, parallel in ((4, 16), (4, 17), (2, 33)):
+                start = len((root / "requests.log").read_text().splitlines())
+                check(port, 2051, "-t", "2", "-p", str(parallel), connections=connections, path="/logged")
+                ports = (root / "requests.log").read_text().splitlines()[start:]
+                assert len(ports) == 2051 and len(set(ports)) == connections
             check(port, 8, "-p", "4", path="/long?q=" + "a" * 3000)
             check(port, 3, path="/empty")
             check(port, 4, path="/missing", result=1)

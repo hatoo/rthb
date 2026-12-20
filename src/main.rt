@@ -269,6 +269,8 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
     let mut sweep = Instant::now();
     let mut poll_budget = 0u32;
     let mut after_batch = false;
+    let pool = worker.budget.pool;
+    let batch_http1 = pool.coalesce && pool.parallel == 0;
     loop {
         // Reuse slots only after processing the entire previous event batch.
         while (!free.is_empty() || slots.len() < limit as usize) && worker.budget.take() {
@@ -316,21 +318,25 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
             if now >= end { return; }
         }
         poll_budget = schedule::poll_budget(poll_budget, n);
-        // On the first empty poll after a burst, let multiplexed responses
-        // accumulate. Count only live streams beyond the first per socket,
-        // respecting peer limits. Avoid delaying startup and the final drain.
-        if n == 0 && after_batch && worker.budget.pool.coalesce && !worker.budget.exhausted {
-            let mut extra = 0usize;
-            for slot in &slots {
-                if let Some(conn) = slot {
-                    extra += conn.extra_streams();
-                    if extra >= 1000 { break; }
-                }
-            }
-            let target = if worker.budget.pool.http3 {
-                schedule::quic_coalesce_target(extra)
+        // Pause only on the first empty poll after a burst. HTTP/1.1
+        // has one slot per socket, so no stream scan is needed.
+        if n == 0 && after_batch && pool.coalesce && !worker.budget.exhausted {
+            let target = if batch_http1 {
+                schedule::http1_coalesce_target(slots.len(), free.len())
             } else {
-                schedule::coalesce_target(extra)
+                // Count live streams beyond the first per socket.
+                let mut extra = 0usize;
+                for slot in &slots {
+                    if let Some(conn) = slot {
+                        extra += conn.extra_streams();
+                        if extra >= 1000 { break; }
+                    }
+                }
+                if pool.http3 {
+                    schedule::quic_coalesce_target(extra, slots.len() - free.len())
+                } else {
+                    schedule::coalesce_target(extra)
+                }
             };
             if target != 0 {
                 let remaining = match deadline {
@@ -346,9 +352,9 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         }
         after_batch = n > 0;
         worker.now = now;
-        // With many ready TLS sockets, send the next requests together
+        // With many ready sockets, send the next requests together
         // after the reads. Small batches benefit from immediate replies.
-        worker.defer = worker.budget.pool.tls && n >= 8;
+        worker.defer = (pool.tls || batch_http1) && n >= 8;
         for i in 0..n {
             let slot = events.slot(i);
             let id = slot as usize;
@@ -408,7 +414,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         parallel,
         tls,
         http3,
-        coalesce: workers > 1 && parallel > 1,
+        coalesce: workers > 1 && (parallel > 1 || (parallel == 0 && !tls && keep_alive)),
     };
     let work = &pool;
     let stop = OnceLock::new();
