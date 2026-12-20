@@ -93,6 +93,18 @@ pub(super) fn http2_coalesce_target(extra: usize, scale: u32) -> usize
     }
 }
 
+// A deferred datagram must be the last one produced by this refill.
+#[inline]
+#[total]
+pub(super) fn quic_defer(confirmed: bool, partial: usize, active: usize, limit: u32) -> bool
+    ensures handshake { result ≡ true → confirmed ≡ true }
+    ensures complete { result ≡ true → partial ≡ 0 }
+    ensures full { result ≡ true → active ≡ limit }
+    ensures eligible { confirmed ≡ true → partial ≡ 0 → active ≡ limit → result ≡ true }
+{
+    confirmed && partial == 0 && active == limit as usize
+}
+
 // Decide once per worker. With spare CPUs, skip the scan and sleep
 // unless this worker could reach the dense UDP batching threshold.
 #[total]

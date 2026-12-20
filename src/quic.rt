@@ -507,10 +507,10 @@ impl Connection {
             }
             if self.out.is_empty() { break; }
             let frames = std::mem::take(&mut self.out);
-            // A completed single-stream request is the last datagram this
-            // connection can produce in this turn. Flush after the batch.
-            let defer = worker.defer && self.confirmed && worker.budget.pool.parallel == 1
-                && self.partial == 0 && !self.streams.is_empty();
+            // Once every stream slot is occupied and the last request fits,
+            // this socket needs no further packet before the batch flush.
+            let defer = worker.defer && crate::schedule::quic_defer(
+                self.confirmed, self.partial, self.streams.len(), worker.budget.pool.parallel);
             self.transmit(2, frames, defer)?;
             if defer {
                 worker.sends.push(self.slot);

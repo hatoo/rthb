@@ -203,7 +203,8 @@ For HTTP/2, the worker processes buffered records and then opens new streams in 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
 Once all active requests on a socket have completed, the worker immediately tries to open new streams. Level-triggered epoll reports any datagrams still queued on that socket.
-When epoll returns at least 8 events at once, the worker defers the final packet of the next request until the end of the batch on connections with a confirmed handshake.
+When epoll returns at least 8 events at once, the worker can send the last datagram for each ready socket after processing the entire event batch.
+This requires a confirmed handshake, all configured stream slots in use, and no partially encoded request. Earlier datagrams go out immediately.
 
 When multiple workers multiplex HTTP/2 or HTTP/3 streams, a worker can wait briefly to collect more responses if epoll has no events immediately after processing a batch.
 To calculate the wait time, each worker counts active streams across its connections, excluding the first stream on each connection.
@@ -240,6 +241,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
+- The HTTP/3 send predicate accepts exactly the three connection conditions above. The proof covers the predicate alone, excluding packet delivery and event ordering.
 - In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.

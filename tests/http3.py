@@ -163,13 +163,15 @@ http {{
             check(port, 1)
             # Multiple ready sockets share a send batch. Verify the exact
             # budget on both sides, including a partial final batch.
-            check(port, 4099, "-p", "1", "-t", "2", connections=64, path="/logged")
-            ports = (root / "requests.log").read_text().splitlines()
-            assert len(ports) == 4099 and len(set(ports)) == 64
+            start = 0
+            for parallel in (1, 2, 8):
+                check(port, 4099, "-p", str(parallel), "-t", "2", connections=64, path="/logged")
+                ports = (root / "requests.log").read_text().splitlines()[start:]
+                assert len(ports) == 4099 and len(set(ports)) == 64
+                start += len(ports)
             # Reuse stream lookup slots over many batches, including a
             # partial last batch with a non-power-of-two stream limit.
             check(port, 10003, "-p", "97", "-t", "2", connections=8, path="/logged")
-            start = len(ports)
             ports = (root / "requests.log").read_text().splitlines()[start:]
             assert len(ports) == 10003 and len(set(ports)) == 8
             # A single connection crosses both the 64 and 16,384 stream
@@ -196,6 +198,8 @@ http {{
                 ports = (root / "requests.log").read_text().splitlines()[start:]
                 assert len(ports) == 2051 and len(set(ports)) == connections
             check(port, 8, "-p", "4", path="/long?q=" + "a" * 3000)
+            # A partial request must keep sending before the batch flush.
+            check(port, 513, "-p", "4", connections=32, path="/long?q=" + "a" * 3000)
             check(port, 3, path="/empty")
             check(port, 4, path="/missing", result=1)
             # Exercise both sides of the one-byte DATA length limit
