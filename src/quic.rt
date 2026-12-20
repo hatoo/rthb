@@ -2,6 +2,7 @@
 // UDP socket. Spaces 0, 1 and 2 are Initial, Handshake and Application.
 // Only packet protection and the TLS transcript are delegated to OpenSSL.
 mod wire;
+mod varint;
 mod packet;
 mod http3;
 mod qpack;

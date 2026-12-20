@@ -1,0 +1,73 @@
+// RFC 9000 section 16. The prefix selects the width, even for a value
+// that could have been encoded in fewer bytes.
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? };
+
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+
+#[inline]
+#[total]
+pub(super) fn decode(bytes: &[u8], pos: &mut usize) -> Option<u64>
+    ensures bounds { (n : ℕ) → result ≡ Some n → pos.old < pos.new × pos.new ≤ length bytes.now }
+    ensures range { (n : ℕ) → result ≡ Some n → n < 4611686018427387904 }
+    ensures failure { result ≡ None → pos.new ≡ pos.old }
+    ensures width {
+        (n first : ℕ) → result ≡ Some n → get_elem? bytes.now pos.old ≡ Some first →
+        pos.new ≡ pos.old + specs.quic_width first }
+    ensures truncated {
+        (first : ℕ) → result ≡ None → get_elem? bytes.now pos.old ≡ Some first →
+        length bytes.now < pos.old + specs.quic_width first }
+    ensures one {
+        (n a : ℕ) → result ≡ Some n → pos.new ≡ pos.old + 1 →
+        get_elem? bytes.now pos.old ≡ Some a →
+        n ≡ a }
+    ensures two {
+        (n a b : ℕ) → result ≡ Some n → pos.new ≡ pos.old + 2 →
+        get_elem? bytes.now pos.old ≡ Some a →
+        get_elem? bytes.now (pos.old + 1) ≡ Some b →
+        n ≡ (a - 64) * 256 + b }
+    ensures four {
+        (n a b c d : ℕ) → result ≡ Some n → pos.new ≡ pos.old + 4 →
+        get_elem? bytes.now pos.old ≡ Some a →
+        get_elem? bytes.now (pos.old + 1) ≡ Some b →
+        get_elem? bytes.now (pos.old + 2) ≡ Some c →
+        get_elem? bytes.now (pos.old + 3) ≡ Some d →
+        n ≡ bit_and (of_big_endian [ a, b, c, d ]) 1073741823 }
+    ensures eight {
+        (n a b c d e f g h : ℕ) → result ≡ Some n → pos.new ≡ pos.old + 8 →
+        get_elem? bytes.now pos.old ≡ Some a →
+        get_elem? bytes.now (pos.old + 1) ≡ Some b →
+        get_elem? bytes.now (pos.old + 2) ≡ Some c →
+        get_elem? bytes.now (pos.old + 3) ≡ Some d →
+        get_elem? bytes.now (pos.old + 4) ≡ Some e →
+        get_elem? bytes.now (pos.old + 5) ≡ Some f →
+        get_elem? bytes.now (pos.old + 6) ≡ Some g →
+        get_elem? bytes.now (pos.old + 7) ≡ Some h →
+        n ≡ bit_and (of_big_endian [ a, b, c, d, e, f, g, h ]) 4611686018427387903 }
+{
+    let i = *pos;
+    if i >= bytes.len() { return None; }
+    let first = bytes[i];
+    if first < 64 {
+        *pos = i + 1;
+        return Some(first as u64);
+    }
+    let left = bytes.len() - i;
+    if first < 128 {
+        if left < 2 { return None; }
+        *pos = i + 2;
+        return Some((first - 64) as u64 * 256 + bytes[i+1] as u64);
+    }
+    if first < 192 {
+        if left < 4 { return None; }
+        *pos = i + 4;
+        let word = u32::from_be_bytes([first, bytes[i+1], bytes[i+2], bytes[i+3]]);
+        return Some((word & 0x3fff_ffff) as u64);
+    }
+    if left < 8 { return None; }
+    *pos = i + 8;
+    let word = u64::from_be_bytes([first, bytes[i+1], bytes[i+2], bytes[i+3],
+                                   bytes[i+4], bytes[i+5], bytes[i+6], bytes[i+7]]);
+    Some(word & 0x3fff_ffff_ffff_ffff)
+}

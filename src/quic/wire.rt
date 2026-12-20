@@ -20,11 +20,9 @@ impl<'a> Reader<'a> {
         Some(&self.bytes[self.pos - n..self.pos])
     }
     pub fn byte(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
+    #[inline]
     pub fn int(&mut self) -> Option<u64> {
-        let first = self.byte()?;
-        let mut n = (first & 63) as u64;
-        for &b in self.take((1usize << (first >> 6)) - 1)? { n = n * 256 + b as u64; }
-        Some(n)
+        super::varint::decode(self.bytes, &mut self.pos)
     }
     pub fn field(&mut self) -> Option<&'a [u8]> {
         let n = self.int()?;

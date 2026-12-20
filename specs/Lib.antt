@@ -79,3 +79,8 @@ covered begin total = total - (total - begin)
 
 abbrev pub grant : ℕ → ℕ → ℕ → ℕ
 grant begin total batch = covered (begin + batch) total - covered begin total
+
+-- RFC 9000 section 16. The two high bits select the encoded width.
+abbrev pub quic_width : ℕ → ℕ
+quic_width first =
+  cond (ltb first 64) 1 (cond (ltb first 128) 2 (cond (ltb first 192) 4 8))
