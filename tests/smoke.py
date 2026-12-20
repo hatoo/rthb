@@ -151,13 +151,13 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     self.wfile.write(header + bytes([65 + i]))
             return
-        if path == b"/same-headers":
+        if path in (b"/same-headers", b"/same-excess"):
             with lock:
                 server.connections += 1
             header = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
             for i in range(5):
                 if i:
-                    assert self.rfile.readline().startswith(b"GET /same-headers ")
+                    assert self.rfile.readline().startswith(b"GET " + path + b" ")
                     while self.rfile.readline() not in (b"\r\n", b""):
                         pass
                 if i == 1:
@@ -171,7 +171,8 @@ class Handler(socketserver.StreamRequestHandler):
                     time.sleep(0.01)
                     self.wfile.write(header[-1:] + b"tri")
                 elif i == 4:
-                    self.wfile.write(header + b"ab")  # EOF one byte early
+                    # After a full hit, reject both early EOF and an extra byte.
+                    self.wfile.write(header + (b"abcd" if path == b"/same-excess" else b"ab"))
                 else:
                     self.wfile.write(header + b"one")
             return
@@ -360,7 +361,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/vary/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
     check("/repeat-error", 3, 1, 1, "2xx=0 other=2 io_errors=1")
-    check("/same-headers", 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
+    for path in ("/same-headers", "/same-excess"):
+        check(path, 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
     check("/body-fin", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")

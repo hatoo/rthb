@@ -47,8 +47,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
 
 enum Outcome {
     Pending,
-    Success,
-    Other,
+    Complete(http::Completion),
     Error,
 }
 
@@ -125,8 +124,7 @@ impl Connection {
             grow_buffer(buf, n);
             return match result {
                 None => Outcome::Error,
-                Some(Some(true)) => Outcome::Success,
-                Some(Some(false)) => Outcome::Other,
+                Some(Some(done)) => Outcome::Complete(done),
                 Some(None) => {
                     if self.stream.pending { continue; }
                     // Drain a short burst before changing interest. WouldBlock
@@ -233,18 +231,18 @@ impl Client for Connection {
     }
 
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, _readable: bool, keep: bool) -> bool {
-        match self.ready(worker, slot) {
+        let done = match self.ready(worker, slot) {
             Outcome::Pending => return true,
-            Outcome::Success => worker.counts.success += 1,
-            Outcome::Other => worker.counts.other += 1,
+            Outcome::Complete(done) => done,
             Outcome::Error => {
                 worker.counts.errors += 1;
                 return false;
             }
-        }
-        if keep && !self.stream.pending && self.response.reusable() && worker.budget.take() {
+        };
+        if done.success { worker.counts.success += 1; }
+        else { worker.counts.other += 1; }
+        if keep && !self.stream.pending && done.reusable && worker.budget.take() {
             self.sent = 0;
-            self.response.reset();
             if worker.defer {
                 worker.sends.push(slot);
                 return true;

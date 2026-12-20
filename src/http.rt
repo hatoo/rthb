@@ -14,8 +14,8 @@ enum Phase {
     Done,
 }
 
-// One bounded entry per worker. The key includes the status line and
-// terminating blank line. No body bytes are stored.
+// One bounded entry per worker. The key ends at the blank line or
+// the first Content-Length field. No body bytes are stored.
 #[derive(Default)]
 pub struct HeaderCache {
     prefix: Vec<u8>,
@@ -45,6 +45,11 @@ impl HeaderCache {
         self.code = code;
         self.length = length;
     }
+}
+
+pub struct Completion {
+    pub success: bool,
+    pub reusable: bool,
 }
 
 pub struct Response {
@@ -117,14 +122,14 @@ impl Response {
         }
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         let mut line = std::mem::take(&mut self.line);
         line.clear();
         *self = Response::new();
         self.line = line;
     }
 
-    pub fn reusable(&self) -> bool {
+    fn reusable(&self) -> bool {
         !self.close && (self.http11 || self.keep)
     }
 
@@ -272,31 +277,46 @@ impl Response {
     }
 
     // None means malformed or truncated. Some(None) means more bytes are needed.
-    pub fn read(&mut self, bytes: &[u8], cache: &mut HeaderCache) -> Option<Option<bool>> {
+    #[inline]
+    pub fn read(&mut self, bytes: &[u8], cache: &mut HeaderCache) -> Option<Option<Completion>> {
         // Only consider a prefix at the start of a new response. A body
         // fragment can contain an entire valid response as ordinary data.
         let fresh = matches!(self.phase, Phase::Status) && self.line.is_empty();
         let mut pos = 0;
-        let mut through_length = 0;
         let mut candidate = if fresh && cache.skip != 0 {
             cache.skip -= 1;
             false
         } else { fresh };
         if candidate {
             if let Some(available) = scan::suffix_len(bytes, &cache.prefix) {
+                if !cache.partial {
+                    if let Some(success) = scan::complete(available, cache.length, cache.code) {
+                        // The parser is already ready for the next status line.
+                        return Some(Some(Completion { success, reusable: true }));
+                    }
+                }
                 self.http11 = true;
                 self.code = cache.code;
                 self.has_length = true;
                 self.remaining = cache.length;
                 if !cache.partial {
                     self.phase = Phase::Fixed;
-                    return self.fixed(available);
+                    self.remaining = scan::fixed_left(cache.length, available)?;
+                    return Some(None);
                 }
                 self.phase = Phase::Headers;
                 pos = cache.prefix.len();
                 candidate = false;
             }
         }
+        let Some(success) = self.parse(bytes, cache, pos, candidate)? else { return Some(None); };
+        let reusable = self.reusable();
+        if reusable { self.reset(); }
+        Some(Some(Completion { success, reusable }))
+    }
+
+    fn parse(&mut self, bytes: &[u8], cache: &mut HeaderCache, mut pos: usize, candidate: bool) -> Option<Option<bool>> {
+        let mut through_length = 0;
         if bytes.is_empty() {
             match self.phase {
                 Phase::UntilClose => self.phase = Phase::Done,
