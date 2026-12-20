@@ -293,6 +293,18 @@ If the connection count exceeds the file descriptor limit, socket creation fails
 - `other` counts all other responses. `io_errors` includes connection failures, read and write errors, malformed chunks, and disconnects before the body is complete. rthb does not retry failed requests.
 - The exit code is 0 if all results are 2xx, 1 if any request failed or no results were recorded, and 2 for invalid arguments.
 
+## Local peak throughput
+
+On Linux with nginx and `taskset`, run a loopback HTTP/1.1 Keep-Alive benchmark with 16 client threads, 1,000 connections, and a 13-byte response body.
+
+```sh
+python3 tests/peak.py --server-cpus 18 --runs 4 --seconds 10
+```
+
+The script compares unrestricted placement with a temporary nginx instance limited to the highest-numbered 18 available logical CPUs. Both cases use one nginx worker per CPU available to the script. The client keeps its original CPU affinity. Each round reverses the run order. Only runs with all responses successful count toward peak and median RPS.
+
+Choose counts smaller than the number of available CPUs. For example, use `--server-cpus 16 18 20` on a 32-CPU host. The best placement depends on the host and workload. These results measure client and server throughput together.
+
 ## Tests
 
 After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
