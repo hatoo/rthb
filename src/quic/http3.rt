@@ -93,6 +93,15 @@ impl Response {
 
 impl Frames {
     fn parse(&mut self, bytes: &[u8]) -> Option<usize> {
+        // A FIN can arrive separately. Parsing only records the status;
+        // Response::read waits for the final offset before counting it.
+        if bytes.is_empty() { return Some(0); }
+        if self.code == 0 && self.skip == 0 {
+            if let Some(code) = qpack::compact(bytes) {
+                self.code = code;
+                return Some(bytes.len());
+            }
+        }
         let mut r = Reader::new(bytes);
         let mut used = 0;
         while r.left() > 0 {

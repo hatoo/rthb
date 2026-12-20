@@ -29,3 +29,43 @@ pub(super) fn indexed(index: u16) -> Option<u32>
     if index < 63 || index > 71 { return None; }
     Some([100, 204, 206, 302, 400, 403, 421, 425, 500][(index - 63) as usize])
 }
+
+ghost { from native.List use get_elem? };
+
+// One HEADERS block with a final, indexed :status followed by one
+// complete DATA frame. Both lengths use one-byte QUIC integers.
+// A miss leaves all bytes for the general streaming parser.
+#[inline]
+#[total]
+pub(super) fn compact(bytes: &[u8]) -> Option<u32>
+    ensures prefix {
+        (code : ℕ) → result ≡ Some code →
+        get_elem? bytes.now 0 ≡ Some 1 × get_elem? bytes.now 2 ≡ Some 0 ×
+        get_elem? bytes.now 3 ≡ Some 0 }
+    ensures status {
+        (code tag : ℕ) → result ≡ Some code → get_elem? bytes.now 4 ≡ Some tag →
+        (tag ≡ 217 × code ≡ 200) ⊎ (tag ≡ 218 × code ≡ 304) ⊎
+        (tag ≡ 219 × code ≡ 404) ⊎ (tag ≡ 220 × code ≡ 503) }
+    ensures frames {
+        (code h : ℕ) → result ≡ Some code → get_elem? bytes.now 1 ≡ Some h →
+        3 ≤ h × h < 64 × h + 4 ≤ length bytes.now ×
+        get_elem? bytes.now (h + 2) ≡ Some 0 ×
+        get_elem? bytes.now (h + 3) ≡ Some (length bytes.now - (h + 4)) ×
+        length bytes.now - (h + 4) < 64 }
+    ensures complete {
+        (h d tag : ℕ) → 3 ≤ h → h < 64 → d < 64 → length bytes.now ≡ h + 4 + d →
+        get_elem? bytes.now 0 ≡ Some 1 → get_elem? bytes.now 1 ≡ Some h →
+        get_elem? bytes.now 2 ≡ Some 0 → get_elem? bytes.now 3 ≡ Some 0 →
+        get_elem? bytes.now 4 ≡ Some tag → 217 ≤ tag → tag ≤ 220 →
+        get_elem? bytes.now (h + 2) ≡ Some 0 → get_elem? bytes.now (h + 3) ≡ Some d →
+        result ≢ None }
+{
+    if bytes.len() < 7 || bytes[0] != 1 || bytes[2] != 0 || bytes[3] != 0 { return None; }
+    let h = bytes[1] as usize;
+    if h < 3 || h >= 64 || h + 4 > bytes.len() { return None; }
+    let len = bytes[h + 3] as usize;
+    if bytes[h + 2] != 0 || len >= 64 || h + 4 + len != bytes.len() { return None; }
+    let tag = bytes[4];
+    if tag < 217 || tag > 220 { return None; }
+    indexed((tag - 192) as u16)
+}

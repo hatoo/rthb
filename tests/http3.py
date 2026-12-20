@@ -86,7 +86,7 @@ def check(port, count, *options, path="/", connections=1, result=0, trust=True):
         assert total == count, p
     if not result:
         assert success == total and not other and not errors, p
-    elif path == "/missing":
+    elif path in ("/missing", "/short-error"):
         assert other == count and not errors, p
     else:
         assert errors == count and "QUIC TLS" in p.stderr, p
@@ -133,6 +133,9 @@ http {{
             return 200 "ok";
         }}
         location = /missing {{ return 404; }}
+        location = /short-error {{ return 503 "busy"; }}
+        location = /data63 {{ return 200 "{'x' * 63}"; }}
+        location = /data64 {{ return 200 "{'x' * 64}"; }}
         location = /empty {{ return 204; }}
         location = /test {{
             if ($ssl_server_name != localhost) {{ return 403; }}
@@ -174,6 +177,11 @@ http {{
             check(port, 8, "-p", "4", path="/long?q=" + "a" * 3000)
             check(port, 3, path="/empty")
             check(port, 4, path="/missing", result=1)
+            # Exercise both sides of the one-byte DATA length limit
+            # and a short indexed non-2xx response under multiplexing.
+            check(port, 128, "-p", "16", path="/data63")
+            check(port, 128, "-p", "16", path="/data64")
+            check(port, 128, "-p", "16", path="/short-error", result=1)
             check(port, 1, path="/body.bin")
             check(port, None, "-p", "8", "-t", "2", connections=4)
             # With 12 connections per worker, each worker can exceed
