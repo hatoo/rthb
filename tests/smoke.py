@@ -47,6 +47,25 @@ class Handler(socketserver.StreamRequestHandler):
             field = BAD_FIELDS[int(path.split(b"/")[-1])]
             self.wfile.write(b"HTTP/1.1 200 OK\r\n" + field + b"\r\n\r\n")
             return
+        if path.startswith(b"/field-span/"):
+            # The limit includes CR and excludes LF. Split the field so the
+            # accumulated length crosses the boundary on the second read.
+            span = int(path.split(b"/")[-1])
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX: " + b"x" * 32768)
+            time.sleep(0.01)
+            self.wfile.write(b"x" * (span - 32772) + b"\r\nContent-Length: 0\r\n\r\n")
+            return
+        if path == b"/split-fields":
+            # Resume after a split CRLF, an interim response and a split name.
+            for part in (b"HTTP/1.1 103 Early Hints\r\nX: a\r", b"\n\r",
+                         b"\nHTTP/1.1 200 OK\r\nX: b\r\nContent-Len",
+                         b"gth: 2\r\nX: c\r\n\r", b"\nOK"):
+                self.wfile.write(part)
+                time.sleep(0.005)
+            return
+        if path == b"/bare-end":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
+            return
         if path == b"/lines":
             # Place LF in every lane of the second 32-byte block.
             lines = b"".join(b"X: " + b"x" * (28 + i) + b"\r\n" for i in range(32))
@@ -237,6 +256,10 @@ with Server(("127.0.0.1", 0), Handler) as server:
         check("/status/" + code, 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/status/299", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/status/300", 1, 1, 1, "2xx=0 other=1 io_errors=0")
+    check("/field-span/65536", 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    check("/field-span/65537", 1, 1, 1, "2xx=0 other=0 io_errors=1")
+    check("/split-fields", 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    check("/bare-end", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
     for path in ("/empty-name", "/missing-colon"):
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")

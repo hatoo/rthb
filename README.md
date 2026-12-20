@@ -271,6 +271,9 @@ For header lines at least 16 bytes long, rthb also checks the first 16 bytes for
 The [AnTT proof](proofs/Lib.antt) shows that each bit in the 32-byte LF mask and the 16-byte colon mask matches the corresponding byte comparison.
 The parser checks any remaining bytes individually and handles CRLF pairs split across reads.
 
+A dedicated loop processes consecutive complete header fields directly from the receive buffer. It stops at the blank line or saves a partial field for the next read.
+The verified length check accepts a buffered prefix and a new fragment exactly when their combined length is at most 65,536 bytes, counting CR and excluding LF. For a complete field, the length helper checks for a final CR and returns the length without it.
+
 A [fixed-width decimal decoder](src/http/scan.rt) handles status codes and one- to three-digit `Content-Length` values. The caller pads short lengths with leading zeroes. Longer lengths still use checked arithmetic.
 The Rattle contracts prove that the decoder accepts exactly three ASCII digits and returns their decimal value. The status check also rejects values below 100 and protocol upgrades (101).
 For nonempty header names, a verified predicate checks the first and last bytes for spaces and tabs. These proofs cover the individual functions. The surrounding parser and its handling of fragmented data are exercised by [regression tests](tests/smoke.py).

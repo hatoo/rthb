@@ -151,6 +151,26 @@ impl Response {
     }
 
     #[inline]
+    fn end_headers(&mut self) -> Option<()> {
+        if self.transfer && self.has_length {
+            return None;
+        }
+        if self.code < 200 {
+            self.reset();
+        } else if self.code == 204 || self.code == 304 {
+            self.phase = Phase::Done;
+        } else if self.chunked {
+            self.phase = Phase::ChunkSize;
+        } else if self.has_length {
+            self.phase = if self.remaining == 0 { Phase::Done } else { Phase::Fixed };
+        } else {
+            self.close = true;
+            self.phase = Phase::UntilClose;
+        }
+        Some(())
+    }
+
+    #[inline]
     fn next_line(&mut self, line: &[u8]) -> Option<()> {
         match self.phase {
             Phase::Status => {
@@ -168,21 +188,7 @@ impl Response {
                 if !line.is_empty() {
                     return self.header(line);
                 }
-                if self.transfer && self.has_length {
-                    return None;
-                }
-                if self.code < 200 {
-                    self.reset();
-                } else if self.code == 204 || self.code == 304 {
-                    self.phase = Phase::Done;
-                } else if self.chunked {
-                    self.phase = Phase::ChunkSize;
-                } else if self.has_length {
-                    self.phase = if self.remaining == 0 { Phase::Done } else { Phase::Fixed };
-                } else {
-                    self.close = true;
-                    self.phase = Phase::UntilClose;
-                }
+                return self.end_headers();
             }
             Phase::ChunkSize => {
                 let size = line.split(|&b| b == b';').next()?;
@@ -228,12 +234,31 @@ impl Response {
                         self.phase = if self.chunked { Phase::ChunkEnd } else { Phase::Done };
                     }
                 }
+                Phase::Headers if self.line.is_empty() => {
+                    // Stay in the header loop until a blank line or a split field.
+                    while pos < bytes.len() {
+                        let end = line_end(bytes, pos);
+                        let part = &bytes[pos..end];
+                        if end == bytes.len() {
+                            if !scan::line_fits(0, part.len()) { return None; }
+                            self.line.extend_from_slice(part);
+                            return Some(None);
+                        }
+                        let len = scan::line_length(part.len(), *part.last()?)?;
+                        pos = end + 1;
+                        if len == 0 {
+                            self.end_headers()?;
+                            break;
+                        }
+                        self.header(&part[..len])?;
+                    }
+                }
                 _ => {
                     // Borrow complete lines, buffering only across read boundaries.
                     let start = pos;
                     pos = line_end(bytes, pos);
                     let part = &bytes[start..pos];
-                    if self.line.len() + part.len() > 65536 {
+                    if !scan::line_fits(self.line.len(), part.len()) {
                         return None;
                     }
                     if pos == bytes.len() {

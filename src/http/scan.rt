@@ -71,3 +71,24 @@ pub(super) fn status(a: u8, b: u8, c: u8) -> Option<u32>
     let code = decimal3(a, b, c)?;
     if code < 100 || code == 101 { None } else { Some(code) }
 }
+
+// Bound the accumulated line even if the final LF is in a later read.
+#[inline]
+#[total]
+pub(super) fn line_fits(buffered: usize, incoming: usize) -> bool
+    ensures bounded { result ≡ true → buffered + incoming ≤ 65536 }
+    ensures complete { buffered + incoming ≤ 65536 → result ≡ true }
+{
+    buffered.saturating_add(incoming) <= 65536
+}
+
+// The caller found LF. The span includes the preceding CR, but not LF.
+#[inline]
+#[total]
+pub(super) fn line_length(span: usize, last: u8) -> Option<usize>
+    ensures valid { (n : ℕ) → result ≡ Some n → n + 1 ≡ span × n < 65536 × last ≡ 13 }
+    ensures complete { 0 < span → span ≤ 65536 → last ≡ 13 → result ≡ Some (span - 1) }
+    ensures blank { result ≡ Some 0 → span ≡ 1 × last ≡ 13 }
+{
+    if span == 0 || !line_fits(0, span) || last != b'\r' { None } else { Some(span - 1) }
+}
