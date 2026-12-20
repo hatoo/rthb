@@ -156,6 +156,21 @@ with client(3, (2, 1, 0), "-p", "8") as server:
                      frame(0, 8, 1, b"\x01ok\x00") +
                      frame(1, 5, 5, b"\x8d") + frame(1, 5, 1))
 
+# Adjacent final DATA may belong to an earlier stream. Mix that case
+# with two complete pairs, including an empty body and a non-2xx status.
+with client(4, (2, 2, 0), "-p", "4") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in (3, 5, 7):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(1, 4, 1, b"\x88") + frame(1, 4, 3, b"\x8d") +
+                     frame(0, 1, 1, b"x") +
+                     frame(1, 4, 7, b"\x8d") + frame(0, 1, 7, b"missing") +
+                     frame(1, 4, 5, b"\x88") + frame(0, 1, 5) +
+                     frame(0, 1, 3, b"end"))
+
 # Split both the frame header and the payload. Following frames must start
 # at exactly the right offset, even when they arrive with the last byte.
 with client(2, (2, 0, 0), "-p", "2") as server:
@@ -186,6 +201,19 @@ with client(1, (1, 0, 0)) as server:
         conn.sendall(data[100:] + data * 511)
         for sid in (0, 1):
             assert read_frame(reader) == (8, 0, sid, struct.pack("!I", 8 * 1024 * 1024))
+        conn.sendall(frame(0, 1, 1))
+
+# A complete pair can trigger connection credit while another stream
+# stays open. No stream-level update is needed for the finished stream.
+with client(2, (2, 0, 0), "-p", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings + frame(1, 4, 1, b"\x88"))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        conn.sendall(frame(0, 0, 1, b"x" * 16384) * 511)
+        conn.sendall(frame(1, 4, 3, b"\x88") + frame(0, 1, 3, b"y" * 16384))
+        assert read_frame(reader) == (8, 0, 0, struct.pack("!I", 8 * 1024 * 1024))
         conn.sendall(frame(0, 1, 1))
 
 # Keep stream 1 live while 3,5,... finish. The new IDs
@@ -269,6 +297,10 @@ for invalid in (name[:-1] + b"\xa2\x03200", b"\x08\x82\xff\xff",
             conn.sendall(settings + frame(1, 5, 1, invalid))
 
 for bad in (settings + frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"abc")[:-1],
+            settings + frame(1, 4, 1, b"\x08\x03103") + frame(0, 1, 1),
+            settings + frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"x" * 16385),
+            settings + frame(1, 4, 1, b"\x88") + frame(0, 9, 1, b"\x02x"),
+            settings + frame(1, 4, 1, b"\x88") + frame(0, 1, 3),
             settings + frame(1, 5, 1, b"\x88" * 16385),
             settings + frame(1, 13, 1, b""),
             settings + frame(1, 13, 1, b"\x02\x88"),

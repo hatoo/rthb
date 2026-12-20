@@ -156,6 +156,41 @@ impl Session {
         Some(())
     }
 
+    #[inline]
+    fn account_data(consumed: &mut u32, out: &mut Vec<u8>, size: usize) {
+        *consumed += size as u32;
+        if *consumed >= WINDOW / 2 {
+            update(out, 0, *consumed);
+            *consumed = 0;
+        }
+    }
+
+    #[inline]
+    fn finish(&mut self, i: usize, counts: &mut Counts) {
+        let stream = self.remove(i);
+        if stream.code < 300 {
+            counts.success += 1;
+        } else {
+            counts.other += 1;
+        }
+    }
+
+    // HEADERS with only END_HEADERS, followed by DATA with only END_STREAM.
+    // Trailers must finish the stream and DATA cannot follow a 1xx directly.
+    #[inline]
+    fn receive_pair(&mut self, id: u32, block: &[u8], size: usize, counts: &mut Counts) -> Option<()> {
+        if !self.settings || self.continuation != 0 || id & 1 == 0 || id >= self.next { return None; }
+        let (i, stream) = frames::stream_mut(&mut self.streams, id, &self.hints)?;
+        if stream.code != 0 { return None; }
+        let code = hpack::status(block)?;
+        if code < 200 { return None; }
+        stream.code = code;
+        // The stream closes here, so only the connection needs credit.
+        Self::account_data(&mut self.consumed, &mut self.out, size);
+        self.finish(i, counts);
+        Some(())
+    }
+
     // size includes the complete wire payload. For fragmented unpadded
     // DATA the payload has already been consumed and body is empty.
     fn receive(&mut self, kind: u8, flags: u8, id: u32, body: &[u8], size: usize, counts: &mut Counts) -> Option<()> {
@@ -216,11 +251,7 @@ impl Session {
         let mut end = flags & END_STREAM != 0;
         if kind == DATA {
             if stream.code == 0 { return None; }
-            self.consumed += size as u32;
-            if self.consumed >= WINDOW / 2 {
-                update(&mut self.out, 0, self.consumed);
-                self.consumed = 0;
-            }
+            Self::account_data(&mut self.consumed, &mut self.out, size);
             stream.consumed += size as u32;
             if !end && stream.consumed >= WINDOW / 2 {
                 update(&mut self.out, id, stream.consumed);
@@ -263,12 +294,7 @@ impl Session {
             }
         }
         if end {
-            let stream = self.remove(i);
-            if stream.code < 300 {
-                counts.success += 1;
-            } else {
-                counts.other += 1;
-            }
+            self.finish(i, counts);
         }
         Some(())
     }

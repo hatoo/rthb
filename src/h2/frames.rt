@@ -1,7 +1,7 @@
 // Bounds are established once for each header and payload.
 #![dialect(Rattle)]
 
-use super::{Counts, Session, DataTail, DATA, MAX_FRAME};
+use super::{Counts, Session, DataTail, DATA, HEADERS, END_HEADERS, END_STREAM, MAX_FRAME};
 
 #[inline]
 #[total]
@@ -14,6 +14,19 @@ pub(super) fn consume(remaining: &mut usize, available: usize) -> usize
     let used = (*remaining).min(available);
     *remaining -= used;
     used
+}
+
+// The caller has already decoded the next nine-byte frame header.
+// Only consume a complete, unpadded final DATA frame on this stream.
+#[inline]
+#[total]
+fn final_data(id: u32, next: u32, kind: u8, flags: u8, size: usize, available: usize) -> bool
+    ensures same { result ≡ true → next ≡ id }
+    ensures tag { result ≡ true → kind ≡ 0 × flags ≡ 1 }
+    ensures fits { result ≡ true → size ≤ 16384 × size ≤ available }
+    ensures complete { next ≡ id → kind ≡ 0 → flags ≡ 1 → size ≤ 16384 → size ≤ available → result ≡ true }
+{
+    kind == DATA && flags == END_STREAM && next == id && size <= MAX_FRAME && size <= available
 }
 
 pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) -> Option<usize>
@@ -38,6 +51,16 @@ pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) ->
         }
         pos += 9;
         let end = pos + size;
+        if header[3] == HEADERS && header[4] == END_HEADERS && input.len() - end >= 9 {
+            let next = &input[end..end + 9];
+            let len = (u32::from_be_bytes([next[0], next[1], next[2], next[3]]) >> 8) as usize;
+            let sid = u32::from_be_bytes([next[5], next[6], next[7], next[8]]) & 0x7fff_ffff;
+            if final_data(id, sid, next[3], next[4], len, input.len() - end - 9) {
+                session.receive_pair(id, &input[pos..end], len, counts)?;
+                pos = end + 9 + len;
+                continue;
+            }
+        }
         match session.receive(header[3], header[4], id, &input[pos..end], size, counts) {
             None => return None,
             Some(()) => {}

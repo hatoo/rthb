@@ -137,6 +137,10 @@ With `--disable-keep-alive`, rthb sends one request per connection and accepts o
 The [frame parser](src/h2/frames.rt) uses the standard Rattle dialect and [loop invariants](proofs/Invariants.antt).
 The proofs cover bounds and integer arithmetic when extracting frames from the receive buffer. They also show that the reported byte count never exceeds the input length.
 
+When a complete HEADERS frame with only `END_HEADERS` is immediately followed by a complete DATA frame with only `END_STREAM` for the same stream, rthb looks up the stream once for both frames.
+The proof for `final_data` checks the decoded stream ID, frame type, flags, 16 KiB limit and available payload length.
+Other frame sequences use the general parser.
+
 For a fragmented, unpadded DATA frame, rthb tracks the remaining byte count without copying the body.
 It handles flow control and `END_STREAM` when the last byte arrives.
 The proof for `consume` shows that it reads at most the available input and the remaining frame length, and that the consumed bytes plus the new remainder equal the original remainder.
