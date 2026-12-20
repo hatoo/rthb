@@ -108,7 +108,7 @@ impl Connection {
             let result = self.stream.write(ep, slot, &request[self.sent..]);
             return self.finish_write(ep, slot, request.len(), now, result);
         }
-        let mut reads_left = 9u32;
+        let mut reads_left = schedule::HTTP1_READS;
         loop {
             let n = match self.stream.read(ep, slot, buf) {
                 Err(ErrorKind::Interrupted) if self.stream.plain() => continue,
@@ -183,7 +183,7 @@ struct Counts {
 }
 
 // Grow once per worker on a full read. Keep the large buffer off the
-// thread stack. Plain HTTP/1.1 limits each turn to nine reads.
+// thread stack. Plain HTTP/1.1 limits each turn to 17 reads.
 const INITIAL_READ: usize = 64 * 1024;
 
 #[inline]

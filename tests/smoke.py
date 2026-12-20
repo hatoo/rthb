@@ -207,11 +207,12 @@ class Handler(socketserver.StreamRequestHandler):
             return
         if path == b"/alternate":
             # Exercise the buffer boundary, the extra reads and
-            # a response that cannot fit even in nine full reads.
+            # a response that cannot fit even in 17 full reads.
             capacity = 260 * 1024
             sizes = (1, 300 * 1024, 256 * 1024, 256 * 1024 + 1,
                      4 * capacity + 17, 5 * capacity + 17,
-                     8 * capacity + 17, 9 * capacity + 17)
+                     8 * capacity + 17, 9 * capacity + 17,
+                     16 * capacity + 17, 17 * capacity + 17)
             with lock:
                 server.connections += 1
             for i in range(2 * len(sizes)):
@@ -224,7 +225,13 @@ class Handler(socketserver.StreamRequestHandler):
                 if size in (256 * 1024, 256 * 1024 + 1):
                     header += b"X:" + b"a" * (4096 - len(header) - 6) + b"\r\n"
                     assert len(header) + 2 == 4096
-                self.wfile.write(header + b"\r\n" + b"x" * size)
+                if size == 16 * capacity + 17:
+                    # A short read near the extended limit must not start a GET.
+                    self.wfile.write(header + b"\r\n" + b"x" * (size - 1))
+                    assert not select.select([self.connection], [], [], 0.02)[0]
+                    self.wfile.write(b"x")
+                else:
+                    self.wfile.write(header + b"\r\n" + b"x" * size)
             return
         if path == b"/fixed-fin":
             with lock:
@@ -379,7 +386,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
-    check("/alternate", 16, 1, 0, "2xx=16 other=0 io_errors=0", 1)
+    check("/alternate", 20, 1, 0, "2xx=20 other=0 io_errors=0", 1)
     check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
     for path in ("/vary/length", "/vary/transfer", "/vary/changed"):
