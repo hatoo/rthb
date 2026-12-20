@@ -25,16 +25,20 @@ pub(crate) fn complete_write(written: usize, pending: usize) -> bool
     written == pending && written != 0
 }
 
-// Reuse an existing edge-triggered read watch only after the entire
-// outstanding request suffix was accepted.
+// Both edge- and level-triggered read watches can receive the next
+// response. A partial write or a TLS retry still needs its own handling.
 #[inline]
 #[total]
-pub(crate) fn keep_read_watch(edge: bool, written: usize, pending: usize) -> bool
-    ensures ready { result ≡ true → edge ≡ true × written ≡ pending × 0 < pending }
-    ensures complete { edge ≡ true → 0 < pending → written ≡ pending → result ≡ true }
+pub(crate) fn keep_read_watch(plain: bool, read_only: bool, written: usize, pending: usize) -> bool
+    ensures ready {
+        result ≡ true → plain ≡ true × read_only ≡ true × written ≡ pending × 0 < pending }
+    ensures complete {
+        plain ≡ true → read_only ≡ true → 0 < pending → written ≡ pending → result ≡ true }
     ensures partial { written < pending → result ≡ false }
+    ensures tls { plain ≡ false → result ≡ false }
+    ensures writable { read_only ≡ false → result ≡ false }
 {
-    edge && complete_write(written, pending)
+    plain && read_only && complete_write(written, pending)
 }
 
 // Advance the request cursor only within the original request. Check the

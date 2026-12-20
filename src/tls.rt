@@ -115,7 +115,11 @@ impl Transport {
         self.retry_read || (readable && self.retry_write == 0)
     }
 
-    pub fn edge_reading(&self) -> bool { self.interest == Interest::EdgeRead }
+    #[inline]
+    pub fn keep_read_watch(&self, written: usize, pending: usize) -> bool {
+        let read_only = matches!(self.interest, Interest::EdgeRead | Interest::Read);
+        epoll::transfer::keep_read_watch(self.plain(), read_only, written, pending)
+    }
 
     pub fn blocked(&self) -> bool {
         self.retry_read || self.retry_write != 0

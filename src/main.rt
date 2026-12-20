@@ -258,7 +258,7 @@ impl Client for Connection {
         let result = self.stream.write(worker.ep, slot, worker.request);
         let len = worker.request.len();
         if let Ok(n) = result {
-            if epoll::transfer::keep_read_watch(self.stream.edge_reading(), n, len) {
+            if self.stream.keep_read_watch(n, len) {
                 return true;
             }
         }
