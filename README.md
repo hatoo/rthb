@@ -193,7 +193,7 @@ During sustained activity it can retry once before waiting. This limits CPU usag
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
-For HTTP/1.1 over TLS and multi-worker plain HTTP/1.1 with Keep-Alive, the worker processes the reads in a batch of 8 or more epoll events before sending the next GET on each connection.
+For HTTP/1.1 over TLS and plain HTTP/1.1 with Keep-Alive, each worker processes the reads in a batch of 8 or more epoll events before sending the next GET on each connection. This also applies to single-worker runs.
 It always waits for the response to finish before sending another request on the same connection.
 With plain HTTP/1.1 and Keep-Alive, a worker in a multi-worker run can also pause for 64 µs on the first empty poll after a batch if it has at least 32 occupied connection slots.
 This gives more sockets time to become readable together.
@@ -243,7 +243,8 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
-- The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
+- The send batching predicate requires at least eight ready events and either TLS or plain HTTP/1.1 with Keep-Alive.
+- The separate HTTP/1.1 batching wait calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
 - The HTTP/3 send predicate accepts exactly the three connection conditions above. The proof covers the predicate alone, excluding packet delivery and event ordering.

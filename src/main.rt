@@ -273,7 +273,6 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
     let mut poll_budget = 0u32;
     let mut after_batch = false;
     let pool = worker.budget.pool;
-    let batch_http1 = pool.coalesce && pool.parallel == 0;
     let coalesce = pool.coalesce && (!pool.http3 ||
         schedule::quic_scan(limit, pool.parallel, pool.spare_cpus));
     loop {
@@ -326,7 +325,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         // Pause only on the first empty poll after a burst. HTTP/1.1
         // has one slot per socket, so no stream scan is needed.
         if n == 0 && after_batch && coalesce && !worker.budget.exhausted {
-            let target = if batch_http1 {
+            let target = if pool.parallel == 0 {
                 schedule::http1_coalesce_target(slots.len(), free.len())
             } else {
                 // Count live streams beyond the first per socket.
@@ -359,7 +358,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         worker.now = now;
         // With many ready sockets, send the next requests together
         // after the reads. Small batches benefit from immediate replies.
-        worker.defer = (pool.tls || batch_http1) && n >= 8;
+        worker.defer = schedule::batch_sends(n, pool.tls, pool.parallel, keep_alive);
         for i in 0..n {
             let slot = events.slot(i);
             let id = slot as usize;

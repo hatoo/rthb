@@ -42,6 +42,19 @@ pub(super) fn poll_budget(previous: u32, ready: usize) -> u32
     if ready == 0 { previous.min(8).saturating_sub(4) } else { previous.min(7) + 1 }
 }
 
+// Process ready reads before refilling a large batch. This decision is
+// independent of the optional sleep after an empty poll.
+#[inline]
+#[total]
+pub(super) fn batch_sends(ready: usize, tls: bool, parallel: u32, keep: bool) -> bool
+    ensures small { ready < 8 → result ≡ false }
+    ensures secure { 8 ≤ ready → tls ≡ true → result ≡ true }
+    ensures reuse { 8 ≤ ready → parallel ≡ 0 → keep ≡ true → result ≡ true }
+    ensures cleartext { tls ≡ false → result ≡ true → parallel ≡ 0 × keep ≡ true }
+{
+    ready >= 8 && (tls || (parallel == 0 && keep))
+}
+
 // A worker with few live keep-alive sockets should wake on the first reply.
 #[inline]
 #[total]

@@ -170,6 +170,14 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
+    # Check the server's request count around the single-worker batching
+    # threshold, including a partial last batch.
+    for sockets in (7, 8, 64):
+        server.received = 0
+        count = 32 * sockets + 3
+        check("/batch", count, sockets, 0, f"requests={count} 2xx={count} other=0 io_errors=0",
+              sockets, ("-t", "1"))
+        assert server.received == count, (server.received, count)
     # Seven initial requests, then 3 workers reserving up to 64 at a time.
     # Check an empty pool, one ticket, full batches and partial tails.
     for count in (7, 8, 7 + 96 * 64, 7 + 96 * 64 + 1, 6301):
