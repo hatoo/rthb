@@ -153,6 +153,8 @@ The [request encoder](src/h2/encode.rt) also has verified contracts for the foll
 
 - `fits` checks whether the encoded length plus 79 bytes for field names and entry overhead fits within 4 KiB.
 - `indexed` preserves all four bytes of the stream ID and produces the expected 13 bytes for the root or non-root path and the selected `:scheme` (`http` or `https`).
+- `indexed_batch` calculates how many indexed frames can start before reaching the stream limit, exhausting stream IDs, or reaching 64 KiB of buffered output. The final frame can extend up to 12 bytes beyond that threshold. The remaining request count can further limit the batch.
+- `set_id` replaces only the four stream ID bytes, so every request in a batch can reuse the same frame template.
 - `boundary` advances without passing the end of the input and keeps the payload within 16 KiB, including the one-byte table size update.
 - `control` selects the frame type and flags for a single frame or the first, intermediate, and final frames of a sequence.
 - `resize` stops using dynamic references when capacity drops below 4 KiB and preserves any pending update even if capacity increases again.

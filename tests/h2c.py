@@ -86,6 +86,40 @@ with client(200, (200, 0, 0), "-t", "2", "-p", "100", "2") as server:
             for sock in (a, b):
                 sock.sendall(burst)
 
+# The SETTINGS acknowledgement occupies nine bytes of the first write.
+# The last 13-byte frame may cross 64 KiB. The next must wait for a refill.
+with client(5100, (5100, 0, 0), "-p", "6000") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0, struct.pack("!HI", 3, 6000)) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        first = 1 + (65536 - 9 + 12) // 13
+        for sid in range(3, 2 * first, 2):
+            assert read_frame(reader) == (1, 5, sid, b"\x82\x86\xbf\xbe")
+        # The PING acknowledgement marks the start of the next write.
+        conn.sendall(frame(6, 0, 0, b"boundary") + ok)
+        assert read_frame(reader) == (6, 1, 0, b"boundary")
+        for sid in range(2 * first + 1, 2 * 5100, 2):
+            assert read_frame(reader) == (1, 5, sid, b"\x82\x86\xbf\xbe")
+        conn.sendall(b"".join(frame(1, 5, sid, b"\x88") for sid in range(3, 2 * 5100, 2)))
+
+# A lower peer limit can temporarily leave more active streams than
+# allowed. Do not open stream 5 until both previous streams have closed.
+with client(3, (3, 0, 0), "-p", "4") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        conn.sendall(frame(4, 0, 0, struct.pack("!HI", 3, 1)))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        conn.sendall(ok + frame(6, 0, 0, b"one-left"))
+        assert read_frame(reader) == (6, 1, 0, b"one-left")
+        conn.sendall(frame(6, 0, 0, b"all-done") + frame(1, 5, 3, b"\x88"))
+        assert read_frame(reader) == (6, 1, 0, b"all-done")
+        assert read_frame(reader)[:3] == (1, 5, 5)
+        conn.sendall(frame(1, 5, 5, b"\x88"))
+
 # The static root path leaves :authority at dynamic index 62.
 with client(2, (2, 0, 0), path="/") as server:
     conn, reader = accept(server, "/")

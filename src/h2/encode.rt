@@ -14,6 +14,21 @@ pub(super) fn fits(encoded: usize) -> bool
     encoded <= 4096 - 79
 }
 
+// An indexed HEADERS frame may start while fewer than 64 KiB are
+// buffered. The last frame can cross the threshold by up to 12 bytes.
+#[inline]
+#[total]
+pub(super) fn indexed_batch(next: u32, buffered: usize, active: usize, limit: usize) -> usize
+    ensures streams { result ≤ limit - active }
+    ensures ids { 0 < result → next + 2 * result ≤ 2147483649 }
+    ensures bytes { 0 < result → buffered + 13 * result ≤ 65548 }
+    ensures full { active + result < limit → next + 2 * result < 2147483648 → 65536 ≤ buffered + 13 * result }
+{
+    let ids = 2147483649u32.saturating_sub(next) / 2;
+    let frames = 65548usize.saturating_sub(buffered) / 13;
+    limit.saturating_sub(active).min(ids as usize).min(frames)
+}
+
 #[inline]
 #[total]
 pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool, tls: bool) -> [u8; 13]
@@ -32,6 +47,21 @@ pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool, tls: bool) -> [u8;
 {
     let (authority, path) = if root { (0xbe, 0x84) } else { (0xbf, 0xbe) };
     [0, 0, 4, HEADERS, END_STREAM | END_HEADERS, a, b, c, d, 0x82, if tls { 0x87 } else { 0x86 }, authority, path]
+}
+
+// The HPACK block and frame metadata are constant within a refill.
+#[inline]
+#[total]
+pub(super) fn set_id(frame: &mut [u8; 13], a: u8, b: u8, c: u8, d: u8)
+    ensures exact {
+        (h i j k l m n o p q r s t : ℕ) →
+        frame.old ≡ [ h, i, j, k, l, m, n, o, p, q, r, s, t ] →
+        frame.new ≡ [ h, i, j, k, l, a, b, c, d, q, r, s, t ] }
+{
+    frame[5] = a;
+    frame[6] = b;
+    frame[7] = c;
+    frame[8] = d;
 }
 
 #[inline]

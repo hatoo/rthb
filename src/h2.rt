@@ -100,7 +100,7 @@ impl Session {
             continuation: 0, end_stream: false, headers: Vec::new(),
             partial: Vec::new(), out, sent: 0,
         };
-        session.open(request);
+        session.open_literal(request);
         session
     }
 
@@ -113,16 +113,17 @@ impl Session {
         removed
     }
 
-    fn open(&mut self, request: &[u8]) {
+    #[inline]
+    fn start_stream(&mut self) -> u32 {
         let id = self.next;
         self.next += 2;
         frames::remember(&mut self.hints, id, self.streams.len());
         self.streams.push(Stream { id, code: 0, consumed: 0 });
-        if id != 1 && self.indexed {
-            let [a, b, c, d] = id.to_be_bytes();
-            self.out.extend_from_slice(&encode::indexed(a, b, c, d, self.root, self.tls));
-            return;
-        }
+        id
+    }
+
+    fn open_literal(&mut self, request: &[u8]) {
+        let id = self.start_stream();
         encode::literal(&mut self.out, id, request, self.reset_table);
         self.reset_table = false;
     }
@@ -386,9 +387,20 @@ impl Connection {
                 let size = limit.min(1024).next_power_of_two();
                 h2.hints.resize(size, 0);
             }
-            while h2.streams.len() < limit && h2.next <= 0x7fff_ffff
-                && h2.out.len() < 65536 && worker.budget.take() {
-                h2.open(worker.request);
+            if h2.indexed {
+                let count = encode::indexed_batch(h2.next, h2.out.len(), h2.streams.len(), limit);
+                let mut frame = encode::indexed(0, 0, 0, 0, h2.root, h2.tls);
+                for _ in 0..count {
+                    if !worker.budget.take() { break; }
+                    let [a, b, c, d] = h2.start_stream().to_be_bytes();
+                    encode::set_id(&mut frame, a, b, c, d);
+                    h2.out.extend_from_slice(&frame);
+                }
+            } else {
+                while h2.streams.len() < limit && h2.next <= 0x7fff_ffff
+                    && h2.out.len() < 65536 && worker.budget.take() {
+                    h2.open_literal(worker.request);
+                }
             }
         }
         if h2.streams.is_empty() || h2.out.len() > 1024 * 1024 {
