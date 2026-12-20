@@ -42,17 +42,22 @@ pub(super) fn poll_budget(previous: u32, ready: usize) -> u32
     if ready == 0 { previous.min(8).saturating_sub(4) } else { previous.min(7) + 1 }
 }
 
-// Each incomplete plain HTTP/1.1 read consumes one of four turns.
-// Zero hands control back to epoll, even when more data is available.
+// Reserve the last read for a fixed-length body that fits in the buffer.
+// Zero also denotes an unknown length or a different parser phase.
 #[inline]
 #[total]
-pub(super) fn http1_reads_left(previous: u32) -> u32
-    ensures bounded { result ≤ 3 }
+pub(super) fn http1_reads_left(previous: u32, remaining: usize, capacity: usize) -> u32
+    ensures bounded { result ≤ 4 }
     ensures stop { previous ≤ 1 → result ≡ 0 }
     ensures progress { 0 < previous → result < previous }
-    ensures exact { 0 < previous → previous ≤ 4 → result + 1 ≡ previous }
+    ensures ordinary { 3 ≤ previous → previous ≤ 5 → result + 1 ≡ previous }
+    ensures last { result ≡ 1 → previous ≡ 2 × 0 < remaining × remaining ≤ capacity }
+    ensures fits { previous ≡ 2 → 0 < remaining → remaining ≤ capacity → result ≡ 1 }
+    ensures unknown { previous ≡ 2 → remaining ≡ 0 → result ≡ 0 }
+    ensures large { previous ≡ 2 → capacity < remaining → result ≡ 0 }
 {
-    previous.min(4).saturating_sub(1)
+    if previous == 2 && (remaining == 0 || remaining > capacity) { return 0; }
+    previous.min(5).saturating_sub(1)
 }
 
 // Process ready reads before refilling a large batch. This decision is

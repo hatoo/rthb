@@ -197,10 +197,10 @@ During sustained activity it can retry once before waiting. This limits CPU usag
 
 For plain HTTP/1.1, rthb tries the first GET immediately after initiating the nonblocking connection. If the socket accepts the entire request, rthb registers it for reads directly. After a partial send it waits for write readiness and sends only the remaining bytes. If the first send would block or is interrupted, rthb checks the connection on the next event before retrying. TLS and h2c keep their separate startup paths.
 
-For plain HTTP/1.1, rthb starts each response with edge-triggered epoll and can read up to four times per socket per turn.
+For plain HTTP/1.1, rthb starts each response with edge-triggered epoll and normally reads up to four times per socket per turn.
 When the socket accepts the next keep-alive GET in one write, a verified predicate lets the worker retain its existing edge-triggered read watch. The send position is already at the end of the request and the last read recorded the current batch timestamp, so both values stay unchanged.
 After a short write, the worker waits for write readiness. A [verified offset check](src/epoll/transfer.rt) advances the send position by exactly the accepted byte count and rejects offsets beyond the request length. An interrupted or blocked write leaves the unsent bytes available for retry.
-If the socket runs out of data, the worker waits for the next event. If the response is still incomplete after four reads, the worker uses level-triggered notifications so epoll reports any bytes still queued.
+If the socket runs out of data, the worker waits for the next event. After four reads, the [verified read budget](src/schedule.rt) allows a fifth read only when a fixed-length body has a positive number of bytes left that fits in the receive buffer. This can finish a response without changing epoll interest just to read the last few bytes. Once the budget runs out, the worker switches to level-triggered notifications so epoll reports any bytes still queued.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
