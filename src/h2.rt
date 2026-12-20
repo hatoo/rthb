@@ -368,7 +368,7 @@ impl Connection {
                 Ok(n) => {
                     self.progress = now;
                     h2.read(&worker.buf[..n], &mut worker.counts)?;
-                    crate::grow_buffer(&mut worker.buf, n);
+                    crate::grow_buffer(&mut worker.buf, n, false);
                 }
                 Err(e) => match e {
                     ErrorKind::WouldBlock | ErrorKind::Interrupted => {}

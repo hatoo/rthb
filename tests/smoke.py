@@ -206,9 +206,11 @@ class Handler(socketserver.StreamRequestHandler):
                     self.wfile.write(ok)
             return
         if path == b"/alternate":
-            # Mix short responses with a body just over four buffers and
-            # one too large to finish even with a fifth full read.
-            sizes = (1, 300 * 1024, 4 * 256 * 1024 + 17, 5 * 256 * 1024 + 17)
+            # Exercise the buffer boundary, the optional fifth read and
+            # a response that cannot fit even in five full reads.
+            capacity = 260 * 1024
+            sizes = (1, 300 * 1024, 256 * 1024, 256 * 1024 + 1,
+                     4 * capacity + 17, 5 * capacity + 17)
             with lock:
                 server.connections += 1
             for i in range(12):
@@ -217,7 +219,11 @@ class Handler(socketserver.StreamRequestHandler):
                     while self.rfile.readline() not in (b"\r\n", b""):
                         pass
                 size = sizes[i % len(sizes)]
-                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
+                header = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n" % size
+                if size in (256 * 1024, 256 * 1024 + 1):
+                    header += b"X:" + b"a" * (4096 - len(header) - 6) + b"\r\n"
+                    assert len(header) + 2 == 4096
+                self.wfile.write(header + b"\r\n" + b"x" * size)
             return
         if path == b"/fixed-fin":
             with lock:

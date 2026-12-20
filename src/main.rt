@@ -120,7 +120,7 @@ impl Connection {
             }
             self.last_progress = now;
             let result = self.response.read(&buf[..n], &mut worker.headers);
-            grow_buffer(buf, n);
+            grow_buffer(buf, n, self.stream.plain());
             return match result {
                 None => Outcome::Error,
                 Some(Some(done)) => Outcome::Complete(done),
@@ -185,12 +185,11 @@ struct Counts {
 // Grow once per worker on a full read. Keep the large buffer off the
 // thread stack. Plain HTTP/1.1 limits each turn to five reads.
 const INITIAL_READ: usize = 64 * 1024;
-const MAX_READ: usize = 256 * 1024;
 
 #[inline]
-fn grow_buffer(buf: &mut Vec<u8>, n: usize) {
-    if n == INITIAL_READ && buf.len() == INITIAL_READ {
-        buf.resize(MAX_READ, 0);
+fn grow_buffer(buf: &mut Vec<u8>, n: usize, plain_http1: bool) {
+    if let Some(size) = schedule::read_growth(buf.len(), n, plain_http1) {
+        buf.resize(size, 0);
     }
 }
 

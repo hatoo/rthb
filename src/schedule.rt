@@ -42,6 +42,25 @@ pub(super) fn poll_budget(previous: u32, ready: usize) -> u32
     if ready == 0 { previous.min(8).saturating_sub(4) } else { previous.min(7) + 1 }
 }
 
+// Grow only after filling the original 64 KiB buffer. Leave 4 KiB of
+// room for HTTP/1.1 headers alongside a 256 KiB body on plain TCP.
+#[inline]
+#[total]
+pub(super) fn read_growth(current: usize, received: usize, plain_http1: bool) -> Option<usize>
+    ensures once {
+        (n : ℕ) → result ≡ Some n → received ≡ current × current ≡ 65536 × current < n × n ≤ 266240 }
+    ensures plain { received ≡ 65536 → current ≡ 65536 → plain_http1 ≡ true → result ≡ Some 266240 }
+    ensures other { received ≡ 65536 → current ≡ 65536 → plain_http1 ≡ false → result ≡ Some 262144 }
+    ensures room {
+        (n body headers : ℕ) → result ≡ Some n → plain_http1 ≡ true →
+        body ≤ 262144 → headers ≤ 4096 → body + headers ≤ n }
+    ensures partial { received < current → result ≡ None }
+    ensures grown { 65536 < current → result ≡ None }
+{
+    if received != super::INITIAL_READ || current != received { return None; }
+    Some(if plain_http1 { 260 * 1024 } else { 256 * 1024 })
+}
+
 // Reserve the last read for a fixed-length body that fits in the buffer.
 // Zero also denotes an unknown length or a different parser phase.
 #[inline]
