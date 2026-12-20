@@ -121,13 +121,26 @@ pub fn datagrams(ep: u32, fd: u32, slot: u32) -> bool {
     linux::epoll_ctl_add(ep, 1, fd, Some(&event)) == 0
 }
 
-mod receive;
+pub(crate) mod transfer;
+
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+#[inline]
+pub fn send(stream: &TcpStream, buf: &[u8]) -> Result<usize, std::io::ErrorKind> {
+    let rc = linux::sendto(stream.as_raw_fd() as u32, buf, MSG_NOSIGNAL, None, 0);
+    transfer_result(rc, buf.len())
+}
 
 // Read from the connected socket without asking for a peer address.
 #[inline]
 pub fn receive(stream: &TcpStream, buf: &mut [u8]) -> Result<usize, std::io::ErrorKind> {
     let rc = linux::recvfrom_no_address(stream.as_raw_fd() as u32, buf, 0, 0);
-    if let Some(n) = receive::count(rc, buf.len()) {
+    transfer_result(rc, buf.len())
+}
+
+#[inline]
+fn transfer_result(rc: isize, len: usize) -> Result<usize, std::io::ErrorKind> {
+    if let Some(n) = transfer::count(rc, len) {
         return Ok(n);
     }
     Err(match rc {

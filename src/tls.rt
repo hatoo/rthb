@@ -1,5 +1,5 @@
 use crate::epoll::{self, Interest};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 
@@ -93,6 +93,8 @@ impl Transport {
         self.retry_read || (readable && self.retry_write == 0)
     }
 
+    pub fn edge_reading(&self) -> bool { self.interest == Interest::EdgeRead }
+
     pub fn blocked(&self) -> bool {
         self.retry_read || self.retry_write != 0
     }
@@ -107,7 +109,7 @@ impl Transport {
     }
 
     pub fn write(&mut self, ep: u32, slot: u32, buf: &[u8]) -> Result<usize, ErrorKind> {
-        if self.handle == 0 { return self.tcp.write(buf).map_err(|e| e.kind()); }
+        if self.handle == 0 { return epoll::send(&self.tcp, buf); }
         // Retry exactly the same prefix even if HTTP/2 appended more frames.
         let len = if self.retry_write == 0 { buf.len() } else { self.retry_write };
         let rc = ffi::rthb_tls_write(self.handle, &buf[..len]);

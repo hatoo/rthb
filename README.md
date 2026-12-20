@@ -184,7 +184,8 @@ rthb automatically caps the thread count at the number of concurrent connections
 
 Each worker uses its own Linux epoll instance to manage connections, writes, and reads.
 Its reusable receive buffer starts at 64 KiB and grows to 256 KiB if a single read fills it.
-Plain HTTP/1.1 and h2c use Linux `recvfrom` on connected TCP sockets without requesting a peer address. The [verified result check](src/epoll/receive.rt) accepts exactly the byte counts from zero through the buffer capacity. Zero signals EOF. Negative results are errors, with separate handling for interrupted and would-block reads.
+Plain HTTP/1.1 and h2c use Linux `recvfrom` and `sendto` on connected TCP sockets. Sends use `MSG_NOSIGNAL` so a peer disconnect cannot raise SIGPIPE.
+The [verified result check](src/epoll/transfer.rt) accepts exactly the byte counts from zero through the supplied buffer length. A zero-byte receive signals EOF. Negative results are errors, with separate handling for interrupted and would-block operations.
 At startup, rthb divides the connections evenly among workers. In fixed-count runs, each worker sends one request per assigned connection, then claims the remaining requests in batches of up to 64.
 The results include requests from all threads. Fixed-count runs report the wall-clock time for the entire run.
 
@@ -193,6 +194,7 @@ If that check finds no events, the worker normally returns to a timed wait.
 During sustained activity it can retry once before waiting. This limits CPU usage when many workers share a core.
 
 For plain HTTP/1.1, rthb starts each response with edge-triggered epoll and can read up to four times per socket per turn.
+After a keep-alive write, a verified predicate lets the worker retain an existing edge-triggered read watch when the entire nonempty request suffix was sent. A short write still requires write readiness.
 If the socket runs out of data, the worker waits for the next event. If the response is still incomplete after four reads, the worker uses level-triggered notifications so epoll reports any bytes still queued.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
@@ -321,6 +323,8 @@ Choose counts smaller than the number of available CPUs. For example, use `--ser
 ## Tests
 
 After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
+
+`python3 tests/short_write.py` uses Linux `strace` fault injection to check HTTP/1.1 keep-alive retries after interrupted, would-block, and partial sends.
 
 `python3 tests/h2c.py` uses a local server to test HTTP/2 multiplexing, out-of-order responses, fragmented headers, PING, GOAWAY, and RST_STREAM.
 `python3 tests/tls.py` generates temporary certificates with the `openssl` command and tests HTTPS, HTTP/2 multiplexing, SNI, ALPN, and certificate errors locally.

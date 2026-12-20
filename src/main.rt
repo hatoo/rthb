@@ -75,11 +75,15 @@ impl Connection {
     // Use edge-triggered reads for the first chunk of plain HTTP/1.1.
     // A completed response needs no further reads before the next GET.
     fn send(&mut self, ep: u32, slot: u32, request: &[u8], now: Instant) -> Outcome {
-        match self.stream.write(ep, slot, &request[self.sent..]) {
+        let pending = &request[self.sent..];
+        match self.stream.write(ep, slot, pending) {
             Ok(0) => return Outcome::Error,
             Ok(n) => {
                 self.sent += n;
                 self.last_progress = now;
+                if epoll::transfer::keep_read_watch(self.stream.edge_reading(), n, pending.len()) {
+                    return Outcome::Pending;
+                }
             }
             Err(e) => match e {
                 ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
