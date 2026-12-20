@@ -117,6 +117,7 @@ impl Connection {
         if self.sent < request.len() {
             return self.send(ep, slot, request, now);
         }
+        let mut reads_left = 4u32;
         loop {
             let n = match self.stream.read(ep, slot, buf) {
                 Err(ErrorKind::Interrupted) if self.stream.plain() => continue,
@@ -135,8 +136,13 @@ impl Connection {
                 Some(Some(false)) => Outcome::Other,
                 Some(None) => {
                     if self.stream.pending { continue; }
-                    // Recheck any queued bytes via level-triggered epoll.
-                    // Keep one plain read per turn even for huge bodies.
+                    // Drain a short burst before changing interest. WouldBlock
+                    // leaves edge-triggered sockets ready for the next arrival.
+                    if self.stream.plain() {
+                        reads_left = schedule::http1_reads_left(reads_left);
+                        if reads_left != 0 { continue; }
+                    }
+                    // Yield to other sockets without losing queued bytes.
                     if !self.stream.watch(ep, slot, epoll::Interest::Read) {
                         return Outcome::Error;
                     }
@@ -184,7 +190,7 @@ struct Counts {
 }
 
 // Grow once per worker on a full read. Keep the large buffer off the
-// thread stack and bound each socket to one read per epoll turn.
+// thread stack. Plain HTTP/1.1 limits each turn to four reads.
 const INITIAL_READ: usize = 64 * 1024;
 const MAX_READ: usize = 256 * 1024;
 

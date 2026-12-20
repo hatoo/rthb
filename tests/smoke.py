@@ -68,8 +68,8 @@ class Handler(socketserver.StreamRequestHandler):
                     self.wfile.write(ok)
             return
         if path == b"/alternate":
-            # Repeatedly switch between complete reads and bodies larger
-            # than the maximum read buffer on the same keep-alive socket.
+            # Exercise single reads, short bursts, and bodies that must
+            # yield to epoll even with four full 256 KiB reads.
             with lock:
                 server.connections += 1
             for i in range(12):
@@ -77,7 +77,7 @@ class Handler(socketserver.StreamRequestHandler):
                     assert self.rfile.readline().startswith(b"GET /alternate ")
                     while self.rfile.readline() not in (b"\r\n", b""):
                         pass
-                size = 300 * 1024 if i % 2 else 1
+                size = (1, 300 * 1024, 4 * 256 * 1024 + 17)[i % 3]
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
             return
         if path == b"/serial":

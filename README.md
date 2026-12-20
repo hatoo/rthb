@@ -191,8 +191,8 @@ After a batch of events, the worker checks epoll again immediately.
 If that check finds no events, the worker normally returns to a timed wait.
 During sustained activity it can retry once before waiting. This limits CPU usage when many workers share a core.
 
-For plain HTTP/1.1, rthb uses edge-triggered epoll for the first read of each response. If the response is incomplete, it switches to level-triggered notifications for the remaining bytes.
-This limits each socket to one successful read per turn while letting epoll report bytes already queued.
+For plain HTTP/1.1, rthb starts each response with edge-triggered epoll and can read up to four times per socket per turn.
+If the socket runs out of data, the worker waits for the next event. If the response is still incomplete after four reads, the worker uses level-triggered notifications so epoll reports any bytes still queued.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
@@ -247,6 +247,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The send batching predicate requires at least eight ready events and either TLS or plain HTTP/1.1 with Keep-Alive.
+- Each incomplete plain HTTP/1.1 read decrements the remaining read budget by one within its range of one to four. The calculation returns zero when the budget is exhausted.
 - The separate HTTP/1.1 batching wait calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
