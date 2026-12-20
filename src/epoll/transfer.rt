@@ -36,3 +36,16 @@ pub(crate) fn keep_read_watch(edge: bool, written: usize, pending: usize) -> boo
 {
     edge && complete_write(written, pending)
 }
+
+// Advance the request cursor only within the original request. Check the
+// remaining space first so the addition cannot wrap.
+#[inline]
+#[total]
+pub(crate) fn advance(sent: usize, written: usize, len: usize) -> Option<usize>
+    ensures exact { (n : ℕ) → result ≡ Some n → n ≡ sent + written × n ≤ len }
+    ensures complete { sent + written ≤ len → result ≡ Some (sent + written) }
+    ensures excess { len < sent + written → result ≡ None }
+{
+    if sent > len || written > len - sent { return None; }
+    Some(sent + written)
+}

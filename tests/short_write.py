@@ -34,7 +34,7 @@ def check(attempt, fault, skipped):
             assert proc.returncode == 0 and b"2xx=3 other=0 io_errors=0" in out, (out, trace)
 
 
-for attempt in (1, 2):
+for attempt in (1, 2, 3):
     check(attempt, "error=EAGAIN", 0)
     check(attempt, "error=EINTR", 0)
     check(attempt, "retval=7", 7)

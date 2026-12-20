@@ -196,7 +196,8 @@ During sustained activity it can retry once before waiting. This limits CPU usag
 For plain HTTP/1.1, rthb tries the first GET immediately after initiating the nonblocking connection. If the socket accepts the entire request, rthb registers it for reads directly. After a partial send it waits for write readiness and sends only the remaining bytes. If the first send would block or is interrupted, rthb checks the connection on the next event before retrying. TLS and h2c keep their separate startup paths.
 
 For plain HTTP/1.1, rthb starts each response with edge-triggered epoll and can read up to four times per socket per turn.
-After a keep-alive write, a verified predicate lets the worker retain an existing edge-triggered read watch when the entire nonempty request suffix was sent. A short write still requires write readiness.
+When the socket accepts the next keep-alive GET in one write, a verified predicate lets the worker retain its existing edge-triggered read watch. The send position is already at the end of the request and the last read recorded the current batch timestamp, so both values stay unchanged.
+After a short write, the worker waits for write readiness. A [verified offset check](src/epoll/transfer.rt) advances the send position by exactly the accepted byte count and rejects offsets beyond the request length. An interrupted or blocked write leaves the unsent bytes available for retry.
 If the socket runs out of data, the worker waits for the next event. If the response is still incomplete after four reads, the worker uses level-triggered notifications so epoll reports any bytes still queued.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
@@ -334,7 +335,7 @@ Choose counts smaller than the number of available CPUs. For example, use `--ser
 
 After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
 
-`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on both the first GET and a subsequent keep-alive GET.
+`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on the first GET and the next two keep-alive GETs.
 
 `python3 tests/h2c.py` uses a local server to test HTTP/2 multiplexing, out-of-order responses, fragmented headers, PING, GOAWAY, and RST_STREAM.
 `python3 tests/tls.py` generates temporary certificates with the `openssl` command and tests HTTPS, HTTP/2 multiplexing, SNI, ALPN, and certificate errors locally.

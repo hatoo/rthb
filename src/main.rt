@@ -62,23 +62,21 @@ struct Connection {
 impl Connection {
     // Use edge-triggered reads for the first chunk of plain HTTP/1.1.
     // A completed response needs no further reads before the next GET.
-    fn send(&mut self, ep: u32, slot: u32, request: &[u8], now: Instant) -> Outcome {
-        let pending = &request[self.sent..];
-        match self.stream.write(ep, slot, pending) {
+    fn finish_write(&mut self, ep: u32, slot: u32, len: usize, now: Instant,
+                    result: Result<usize, ErrorKind>) -> Outcome {
+        match result {
             Ok(0) => return Outcome::Error,
             Ok(n) => {
-                self.sent += n;
+                let Some(next) = epoll::transfer::advance(self.sent, n, len) else { return Outcome::Error; };
+                self.sent = next;
                 self.last_progress = now;
-                if epoll::transfer::keep_read_watch(self.stream.edge_reading(), n, pending.len()) {
-                    return Outcome::Pending;
-                }
             }
             Err(e) => match e {
                 ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
                 _ => return Outcome::Error,
             }
         }
-        let done = self.sent == request.len();
+        let done = self.sent == len;
         if !self.stream.blocked() {
             let interest = if !done {
                 epoll::Interest::Write
@@ -107,7 +105,8 @@ impl Connection {
             }
         }
         if self.sent < request.len() {
-            return self.send(ep, slot, request, now);
+            let result = self.stream.write(ep, slot, &request[self.sent..]);
+            return self.finish_write(ep, slot, request.len(), now, result);
         }
         let mut reads_left = 4u32;
         loop {
@@ -242,7 +241,6 @@ impl Client for Connection {
         if done.success { worker.counts.success += 1; }
         else { worker.counts.other += 1; }
         if keep && !self.stream.pending && done.reusable && worker.budget.take() {
-            self.sent = 0;
             if worker.defer {
                 worker.sends.push(slot);
                 return true;
@@ -252,8 +250,19 @@ impl Client for Connection {
         false
     }
 
+    #[inline]
     fn flush(&mut self, worker: &mut Worker<'_>, slot: u32) -> bool {
-        if let Outcome::Pending = self.send(worker.ep, slot, worker.request, worker.now) {
+        // A completed response leaves sent at request.len() and last_progress
+        // at this batch's timestamp. A full refill preserves both values.
+        let result = self.stream.write(worker.ep, slot, worker.request);
+        let len = worker.request.len();
+        if let Ok(n) = result {
+            if epoll::transfer::keep_read_watch(self.stream.edge_reading(), n, len) {
+                return true;
+            }
+        }
+        self.sent = 0;
+        if let Outcome::Pending = self.finish_write(worker.ep, slot, len, worker.now, result) {
             return true;
         }
         worker.counts.errors += 1;
