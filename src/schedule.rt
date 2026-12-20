@@ -53,31 +53,22 @@ pub(super) fn http1_coalesce_target(slots: usize, free: usize) -> usize
     if slots.saturating_sub(free) >= 32 { 64 } else { 0 }
 }
 
-// HTTP/2 over TLS and lightly multiplexed cleartext connections.
+// Estimate total concurrency from a worker's live streams only once
+// the local batch is large enough. Keep the short waits for sparse loads.
 #[inline]
 #[total]
-pub(super) fn coalesce_target(extra: usize) -> usize
+pub(super) fn http2_coalesce_target(extra: usize, workers: u32) -> usize
+    ensures bounded { result ≤ 1000 }
     ensures idle { extra < 12 → result ≡ 0 }
     ensures small { 12 ≤ extra → extra ≤ 16 → result ≡ 64 }
-    ensures growing { 16 ≤ extra → extra ≤ 32 → result ≡ extra * 4 }
-    ensures plateau { 32 ≤ extra → extra ≤ 128 → result ≡ 128 }
-    ensures large { 128 ≤ extra → result ≡ extra }
+    ensures growing { 16 ≤ extra → extra < 32 → result ≡ extra * 4 }
+    ensures busy { 32 ≤ extra → 128 ≤ result }
+    ensures floor { 32 ≤ extra → extra * workers ≤ 128 → result ≡ 128 }
+    ensures scaled { 32 ≤ extra → 128 ≤ extra * workers → extra * workers ≤ 1000 → result ≡ extra * workers }
+    ensures capped { 32 ≤ extra → 1000 ≤ extra * workers → result ≡ 1000 }
 {
     if extra < 12 { return 0; }
-    if extra >= 128 { return extra; }
-    (extra * 4).max(64).min(128)
-}
-
-// For busy cleartext workers, estimate total concurrency from the local
-// active streams. Cap the pause even for uneven loads or large limits.
-#[inline]
-#[total]
-pub(super) fn h2c_coalesce_target(extra: usize, workers: u32) -> usize
-    ensures bounded { 128 ≤ result × result ≤ 1000 }
-    ensures floor { extra * workers ≤ 128 → result ≡ 128 }
-    ensures scaled { 128 ≤ extra * workers → extra * workers ≤ 1000 → result ≡ extra * workers }
-    ensures capped { 1000 ≤ extra * workers → result ≡ 1000 }
-{
+    if extra < 32 { return (extra * 4).max(64); }
     match extra.checked_mul(workers as usize) {
         Some(total) => total.max(128).min(1000),
         None => 1000,

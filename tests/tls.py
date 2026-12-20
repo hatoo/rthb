@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 @contextmanager
-def client(*options, count=1, trusted=True, protocol="http/1.1", error=None, resumed=None):
+def client(*options, count=1, connections=None, trusted=True, protocol="http/1.1", error=None, resumed=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     if protocol:
@@ -27,6 +27,8 @@ def client(*options, count=1, trusted=True, protocol="http/1.1", error=None, res
         if trusted:
             cmd.extend(["--cacert", cert])
         cmd.extend([f"127.0.0.1:{port}", "/test", str(count)])
+        if connections is not None:
+            cmd.append(str(connections))
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             def accept(raw=False, rotate=False):
                 conn, _ = server.accept()
@@ -157,6 +159,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 conn.sendall(part)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 0)
             assert conn.recv(1) == b""
+
+    # Each worker has 99 extra streams. Resume after an idle poll with
+    # out-of-order replies in separate TLS records on both connections.
+    with client("--http2", "-t", "2", "-p", "100", count=200, connections=2,
+                protocol="h2") as (accept, _, _):
+        with accept() as a, accept() as b:
+            for conn in (a, b):
+                with conn.makefile("rb") as reader:
+                    assert conn.selected_alpn_protocol() == "h2"
+                    assert reader.read(24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                    assert [read_frame(reader)[0] for _ in range(3)] == [4, 8, 1]
+                    conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+                    assert read_frame(reader) == (4, 1, 0, b"")
+                    for sid in range(3, 200, 2):
+                        assert read_frame(reader)[:3] == (1, 5, sid)
+            for first in (3, 1):
+                time.sleep(0.002)
+                burst = b"".join(frame(1, 5, sid, b"\x88") for sid in range(first, 200, 4))
+                for conn in (a, b):
+                    conn.sendall(burst)
 
     with client("--http2", error="ALPN") as (accept, _, _):
         with accept() as conn:

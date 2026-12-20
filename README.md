@@ -202,16 +202,16 @@ When epoll returns at least 8 events at once, the worker defers the final packet
 When multiple workers multiplex HTTP/2 or HTTP/3 streams, a worker can wait briefly to collect more responses if epoll has no events immediately after processing a batch.
 To calculate the wait time, each worker counts active streams across its connections, excluding the first stream on each connection.
 
-| Additional streams | h2c | HTTP/2 over TLS | HTTP/3 |
-|---:|---:|---:|---:|
-| 0–11 | No wait | No wait | No wait |
-| 12–16 | 64 µs | 64 µs | No wait |
-| 17–31 | 4 µs per additional stream | 4 µs per additional stream | No wait |
-| 32–127 | Scaled | 128 µs | 64 µs with at least two occupied sockets per worker, otherwise no wait |
-| 128–999 | Scaled | 1 µs per additional stream | 64 µs |
-| 1,000 or more | 1 ms | 1 ms | 512 µs |
+| Additional streams | HTTP/2 (h2c or TLS) | HTTP/3 |
+|---:|---:|---:|
+| 0–11 | No wait | No wait |
+| 12–16 | 64 µs | No wait |
+| 17–31 | 4 µs per additional stream | No wait |
+| 32–127 | Scaled | 64 µs with at least two occupied sockets per worker, otherwise no wait |
+| 128–999 | Scaled | 64 µs |
+| 1,000 or more | 1 ms | 512 µs |
 
-For the scaled h2c wait, each worker multiplies its own additional stream count by the number of workers and clamps the result to 128–1,000 µs.
+For the scaled HTTP/2 wait, each worker multiplies its own additional stream count by the number of workers and clamps the result to 128–1,000 µs.
 For example, two connections with 32 active streams each give a worker 62 additional streams. With 16 workers, the target is 992 µs.
 
 The HTTP/2 and HTTP/3 waits in the table do not apply to single-worker runs or runs with one stream per connection.
@@ -224,7 +224,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
-- The scaled h2c calculation returns the exact product within its range and clamps larger products to 1,000 µs, including on multiplication overflow.
+- The scaled HTTP/2 calculation returns the exact product within its range and clamps larger products to 1,000 µs, including on multiplication overflow.
 - In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.

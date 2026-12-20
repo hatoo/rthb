@@ -335,10 +335,8 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                 }
                 if pool.http3 {
                     schedule::quic_coalesce_target(extra, slots.len() - free.len())
-                } else if !pool.tls && extra >= 32 {
-                    schedule::h2c_coalesce_target(extra, pool.workers)
                 } else {
-                    schedule::coalesce_target(extra)
+                    schedule::http2_coalesce_target(extra, pool.workers)
                 }
             };
             if target != 0 {
