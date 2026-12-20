@@ -147,7 +147,7 @@ struct Work {
     total: Option<usize>,
     batch: usize,
     parallel: u32,
-    workers: u32,
+    http2_scale: u32,
     coalesce: bool,
     tls: bool,
     http3: bool,
@@ -336,7 +336,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                 if pool.http3 {
                     schedule::quic_coalesce_target(extra, slots.len() - free.len())
                 } else {
-                    schedule::http2_coalesce_target(extra, pool.workers)
+                    schedule::http2_coalesce_target(extra, pool.http2_scale)
                 }
             };
             if target != 0 {
@@ -408,12 +408,20 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
              keep_alive: bool, workers: u32, parallel: u32, tls: bool, http3: bool) -> (Counts, f64) {
     // Smaller runs use finer-grained reservations to keep workers occupied.
     let batch = schedule::batch_size(count.unwrap_or(limit), limit, workers);
+    // Query the affinity mask once, outside the event loop. If unavailable,
+    // keep the full worker multiplier used on contended hosts.
+    let http2_scale = if !http3 && parallel > 1 && workers > 4 {
+        let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+        schedule::http2_scale(workers, cpus)
+    } else {
+        workers
+    };
     let pool = Work {
         next: AtomicUsize::new(limit as usize),
         total: count.map(|n| n as usize),
         batch,
         parallel,
-        workers,
+        http2_scale,
         tls,
         http3,
         coalesce: workers > 1 && (parallel > 1 || (parallel == 0 && !tls && keep_alive)),

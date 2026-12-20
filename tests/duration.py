@@ -134,10 +134,12 @@ reader.close()
 conn.close()
 
 # Test both sides of the 32-extra-stream threshold, the scaled wait and
-# the 1 ms cap. Both workers must refill after an idle poll before cutoff.
-for streams in (16, 32, 33, 100, 501):
-    with timed(["--h2c", "-t", "2", "-p", str(streams), "-d", "200ms"], (4, 0, 0), 2) as server:
-        peers = [server.accept()[0] for _ in range(2)]
+# the 1 ms cap. With more than four workers, also exercise CPU detection.
+# Every worker must refill after an idle poll before cutoff.
+for workers, streams in ((2, 16), (2, 32), (2, 33), (2, 100), (2, 501), (8, 64)):
+    options = ["--h2c", "-t", str(workers), "-p", str(streams), "-d", "200ms"]
+    with timed(options, (2 * workers, 0, 0), workers) as server:
+        peers = [server.accept()[0] for _ in range(workers)]
         readers = [sock.makefile("rb") for sock in peers]
         for sock, reader in zip(peers, readers):
             sock.settimeout(1)

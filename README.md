@@ -217,8 +217,11 @@ To calculate the wait time, each worker counts active streams across its connect
 | 128–999 | Scaled | 64 µs |
 | 1,000 or more | 1 ms | 512 µs |
 
-For the scaled HTTP/2 wait, each worker multiplies its own additional stream count by the number of workers and clamps the result to 128–1,000 µs.
-For example, two connections with 32 active streams each give a worker 62 additional streams. With 16 workers, the target is 992 µs.
+For the scaled HTTP/2 wait, each worker multiplies its additional stream count by a multiplier and clamps the result to 128–1,000 µs.
+The multiplier is the worker count, capped at four when the process can use at least two logical CPUs per worker.
+rthb checks the Linux CPU affinity mask at startup. This count can exceed a container's CPU quota. If the check fails, rthb uses the full worker count.
+For example, two connections with 32 active streams each give a worker 62 additional streams. With 16 workers, the target is 248 µs on 32 logical CPUs and 992 µs on eight.
+Shorter waits can increase both throughput and CPU usage.
 
 The HTTP/2 and HTTP/3 waits in the table do not apply to single-worker runs or runs with one stream per connection.
 OS scheduling can extend the wait. Batching favors throughput and may delay processing of individual responses.
@@ -230,7 +233,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
-- The scaled HTTP/2 calculation returns the exact product within its range and clamps larger products to 1,000 µs, including on multiplication overflow.
+- The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.
