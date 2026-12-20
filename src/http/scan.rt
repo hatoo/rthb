@@ -117,3 +117,26 @@ pub(super) fn length_agrees(seen: bool, previous: usize, incoming: usize) -> boo
 {
     !seen || previous == incoming
 }
+
+#[inline]
+#[total]
+fn identical(bytes: &[u8], previous: &[u8]) -> bool
+    ensures exact { result ≡ true → bytes.now ≡ previous.now }
+    ensures nonempty { result ≡ true → 0 < length bytes.now }
+{
+    !bytes.is_empty() && bytes == previous
+}
+
+// On a hit the caller can consume exactly the bytes after the cached
+// header as body data, including when the body is still incomplete.
+#[inline]
+#[total]
+pub(super) fn body_bytes(bytes: &[u8], header: &[u8]) -> Option<usize>
+    ensures prefix { (n : ℕ) → result ≡ Some n → take (length header.now) bytes.now ≡ header.now }
+    ensures size { (n : ℕ) → result ≡ Some n → 0 < length header.now × length header.now + n ≡ length bytes.now }
+    ensures short { length bytes.now < length header.now → result ≡ None }
+{
+    let n = header.len();
+    if n == 0 || n > bytes.len() || !identical(&bytes[..n], header) { return None; }
+    Some(bytes.len() - n)
+}

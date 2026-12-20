@@ -14,6 +14,31 @@ enum Phase {
     Done,
 }
 
+// One bounded entry per worker. The key includes the status line and
+// terminating blank line. No body bytes are stored.
+#[derive(Default)]
+pub struct HeaderCache {
+    prefix: Vec<u8>,
+    code: u32,
+    length: usize,
+    skip: u8,
+}
+
+impl HeaderCache {
+    fn remember(&mut self, prefix: &[u8], code: u32, length: usize) {
+        if prefix.len() > 512 { return; }
+        if self.prefix.is_empty() {
+            self.prefix.extend_from_slice(prefix);
+            self.code = code;
+            self.length = length;
+        } else {
+            // Limit comparisons and copies on changing headers.
+            self.prefix.clear();
+            self.skip = 32;
+        }
+    }
+}
+
 pub struct Response {
     phase: Phase,
     line: Vec<u8>,
@@ -239,7 +264,24 @@ impl Response {
     }
 
     // None means malformed or truncated. Some(None) means more bytes are needed.
-    pub fn read(&mut self, bytes: &[u8]) -> Option<Option<bool>> {
+    pub fn read(&mut self, bytes: &[u8], cache: &mut HeaderCache) -> Option<Option<bool>> {
+        // Only consider a prefix at the start of a new response. A body
+        // fragment can contain an entire valid response as ordinary data.
+        let fresh = matches!(self.phase, Phase::Status) && self.line.is_empty();
+        let candidate = if fresh && cache.skip != 0 {
+            cache.skip -= 1;
+            false
+        } else { fresh };
+        if candidate {
+            if let Some(available) = scan::body_bytes(bytes, &cache.prefix) {
+                self.http11 = true;
+                self.code = cache.code;
+                self.has_length = true;
+                self.remaining = cache.length;
+                self.phase = Phase::Fixed;
+                return self.fixed(available);
+            }
+        }
         let mut pos = 0;
         if bytes.is_empty() {
             match self.phase {
@@ -275,6 +317,9 @@ impl Response {
                         if len == 0 {
                             self.end_headers()?;
                             if let Phase::Fixed = self.phase {
+                                if candidate && self.http11 && !self.close {
+                                    cache.remember(&bytes[..pos], self.code, self.remaining);
+                                }
                                 return self.fixed(bytes.len() - pos);
                             }
                             break;

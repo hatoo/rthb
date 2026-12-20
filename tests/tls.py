@@ -86,10 +86,13 @@ with tempfile.TemporaryDirectory() as tmp:
     # Each send is one short TLS record. Put the excess byte in the same
     # read as the end of the declared body, including after a partial body.
     for split in (False, True):
-        with client(error="") as (accept, _, _):
+        with client(count=2, error="") as (accept, _, _):
             with accept() as conn:
                 assert conn.recv(1024).startswith(b"GET /test ")
                 prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nO"
+                # Warm the worker's header entry before the overlong reply.
+                conn.sendall(prefix + b"K")
+                assert conn.recv(1024).startswith(b"GET /test ")
                 if split:
                     conn.sendall(prefix)
                     conn.sendall(b"K!")

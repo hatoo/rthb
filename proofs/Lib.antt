@@ -1,3 +1,5 @@
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.rthb.crate.needs use http-scan-identical-returns-clause-exact-goal
 from RattleGenerated.Prelude use ThisTarget
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
@@ -32,3 +34,8 @@ mod _ ⦃this_target : ThisTarget⦄ where
   pub http-scan-colons-returns-clause-lanes {𝓁} : http-scan-colons-returns-clause-lanes-goal {𝓁}
   http-scan-colons-returns-clause-lanes known i valid =
     grind (delimiter_lane 16 58 known.args.bytes.now i known.requires valid)
+
+  pub http-scan-identical-returns-clause-exact {𝓁} : http-scan-identical-returns-clause-exact-goal {𝓁}
+  http-scan-identical-returns-clause-exact known hit =
+    same_if_list_eq eqb known.args.bytes.now known.args.previous.now
+        (grind (known, hit)) (λ x y same. grind only same)

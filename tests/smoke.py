@@ -105,6 +105,44 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
             return
+        if path == b"/repeat-error":
+            # An identical non-2xx header must keep its classification. A
+            # change to the last byte of the header must invalidate the hit.
+            header = b"HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\n"
+            for i in range(3):
+                if i:
+                    assert self.rfile.readline().startswith(b"GET /repeat-error ")
+                    while self.rfile.readline() not in (b"\r\n", b""):
+                        pass
+                if i == 2:
+                    self.wfile.write(header[:-1] + b"x\n")
+                else:
+                    self.wfile.write(header + bytes([65 + i]))
+            return
+        if path == b"/same-headers":
+            with lock:
+                server.connections += 1
+            header = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+            for i in range(5):
+                if i:
+                    assert self.rfile.readline().startswith(b"GET /same-headers ")
+                    while self.rfile.readline() not in (b"\r\n", b""):
+                        pass
+                if i == 1:
+                    # A matching header alone cannot complete the response.
+                    self.wfile.write(header + b"tw")
+                    assert not select.select([self.connection], [], [], 0.03)[0]
+                    self.wfile.write(b"o")
+                elif i == 2:
+                    # Split the cached prefix itself, including its final CRLF.
+                    self.wfile.write(header[:-1])
+                    time.sleep(0.01)
+                    self.wfile.write(header[-1:] + b"tri")
+                elif i == 4:
+                    self.wfile.write(header + b"ab")  # EOF one byte early
+                else:
+                    self.wfile.write(header + b"one")
+            return
         if path == b"/repeat":
             with lock:
                 server.connections += 1
@@ -283,6 +321,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
+    check("/repeat-error", 3, 1, 1, "2xx=0 other=2 io_errors=1")
+    check("/same-headers", 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
     check("/body-fin", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")

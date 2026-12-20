@@ -287,6 +287,10 @@ For nonempty header names, a verified predicate checks the first and last bytes 
 Both header paths use the same verified check for duplicate `Content-Length` fields. Repeated values must agree numerically.
 For a fixed-length body, the parser consumes the rest of the current read in one step. The verified subtraction returns the exact number of bytes still needed and rejects a read containing more body bytes than remain.
 
+Each HTTP/1.1 worker can retain one parsed header block of up to 512 bytes, including the status line and final CRLF. This applies to reusable HTTP/1.1 responses with a positive fixed body length when the whole block arrives in the first read. The same logic runs after TLS decryption.
+At the start of a response, the [verified prefix check](src/http/scan.rt) requires an exact byte match and returns the number of body bytes in the current read. The worker still sends every GET and reads and checks the full body length each time. It stores no body bytes in the cache.
+When a different eligible header block arrives, the worker clears the entry and skips the next 32 comparisons to limit overhead when headers change frequently.
+
 ### HTTP/1.1 connection reuse
 
 **Keep-Alive is enabled by default.** On each connection, rthb reads the entire response before sending the next GET.

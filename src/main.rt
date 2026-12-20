@@ -121,7 +121,7 @@ impl Connection {
                 return Outcome::Error;
             }
             self.last_progress = now;
-            let result = self.response.read(&buf[..n]);
+            let result = self.response.read(&buf[..n], &mut worker.headers);
             grow_buffer(buf, n);
             return match result {
                 None => Outcome::Error,
@@ -200,6 +200,7 @@ struct Worker<'a> {
     budget: Budget<'a>,
     counts: Counts,
     buf: Vec<u8>,
+    headers: http::HeaderCache,
     now: Instant,
     sends: Vec<u32>,
     defer: bool,
@@ -274,6 +275,7 @@ fn run(ep: u32, addr: SocketAddr, request: &[u8], work: &Work, limit: u32, keep_
         budget: Budget { pool: work, left: limit as usize, exhausted: false },
         counts: Counts { success: 0, other: 0, errors: 0, full: 0, resumed: 0 },
         buf: vec![0; INITIAL_READ],
+        headers: http::HeaderCache::default(),
         now: Instant::now(),
         sends: Vec::new(),
         defer: false,
