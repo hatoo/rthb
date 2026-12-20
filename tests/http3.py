@@ -169,8 +169,15 @@ http {{
             # Reuse stream lookup slots over many batches, including a
             # partial last batch with a non-power-of-two stream limit.
             check(port, 10003, "-p", "97", "-t", "2", connections=8, path="/logged")
-            ports = (root / "requests.log").read_text().splitlines()[len(ports):]
+            start = len(ports)
+            ports = (root / "requests.log").read_text().splitlines()[start:]
             assert len(ports) == 10003 and len(set(ports)) == 8
+            # A single connection crosses both the 64 and 16,384 stream
+            # ID boundaries. Count requests at nginx as well as responses.
+            start += len(ports)
+            check(port, 5001, "-p", "100", path="/logged")
+            ports = (root / "requests.log").read_text().splitlines()[start:]
+            assert len(ports) == 5001 and len(set(ports)) == 1
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")

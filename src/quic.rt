@@ -300,7 +300,7 @@ impl Connection {
         if i < self.streams.len() { self.remember(self.streams[i].id, i); }
     }
 
-    fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, counts: &mut Counts) -> Option<()> {
+    fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, r: &mut Reader<'_>, counts: &mut Counts) -> Option<()> {
         if id % 4 == 3 {
             if id / 4 >= 8 || offset + data.len() as u64 > 65536 { return None; }
             let i = match self.uni.iter().position(|s| s.id == id) {
@@ -323,6 +323,10 @@ impl Connection {
         let stream = &mut self.streams[i];
         if offset + data.len() as u64 > stream.credit { return None; }
         let before = stream.input.offset;
+        // Combine an adjacent empty FIN only on a fresh request stream.
+        // Reordered data and retransmissions still go through reassembly.
+        let fin = fin || (offset == 0 && stream.input.pristine()
+            && varint::finish(r.bytes, &mut r.pos, id, data.len()));
         let status = stream.read(offset, data, fin)?;
         self.consumed += stream.input.offset - before;
         if self.consumed > self.credit { return None; }
@@ -381,7 +385,7 @@ impl Connection {
                     let id = r.int()?;
                     let offset = if tag & 4 != 0 { r.int()? } else { 0 };
                     let data = if tag & 2 != 0 { r.field()? } else { r.take(r.left())? };
-                    self.stream(id, offset, data, tag & 1 != 0, counts)?;
+                    self.stream(id, offset, data, tag & 1 != 0, &mut r, counts)?;
                 }
                 16 => self.max_data = self.max_data.max(r.int()?),
                 18 => self.max_streams = self.max_streams.max(r.int()?),

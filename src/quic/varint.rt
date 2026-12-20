@@ -71,3 +71,95 @@ pub(super) fn decode(bytes: &[u8], pos: &mut usize) -> Option<u64>
                                    bytes[i+4], bytes[i+5], bytes[i+6], bytes[i+7]]);
     Some(word & 0x3fff_ffff_ffff_ffff)
 }
+
+// Look ahead for STREAM with OFF, LEN and FIN set, a one-byte offset,
+// and a zero-length payload. Leave every other frame for the main loop.
+#[inline]
+#[total]
+pub(super) fn finish(bytes: &[u8], pos: &mut usize, id: u64, end: usize) -> bool
+    ensures miss { result ≡ false → pos.new ≡ pos.old }
+    ensures frame {
+        result ≡ true → pos.old + 4 ≤ pos.new × pos.new ≤ length bytes.now ×
+        get_elem? bytes.now pos.old ≡ Some 15 × end < 64 ×
+        get_elem? bytes.now (pos.new - 2) ≡ Some end ×
+        get_elem? bytes.now (pos.new - 1) ≡ Some 0 }
+    ensures width {
+        (first : ℕ) → result ≡ true → get_elem? bytes.now (pos.old + 1) ≡ Some first →
+        pos.new ≡ pos.old + 3 + specs.quic_width first }
+    ensures one {
+        (a : ℕ) → result ≡ true → pos.new ≡ pos.old + 4 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        id ≡ a }
+    ensures two {
+        (a b : ℕ) → result ≡ true → pos.new ≡ pos.old + 5 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        id ≡ (a - 64) * 256 + b }
+    ensures four {
+        (a b c d : ℕ) → result ≡ true → pos.new ≡ pos.old + 7 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some c →
+        get_elem? bytes.now (pos.old + 4) ≡ Some d →
+        id ≡ bit_and (of_big_endian [ a, b, c, d ]) 1073741823 }
+    ensures eight {
+        (a b c d e f g h : ℕ) → result ≡ true → pos.new ≡ pos.old + 11 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some c →
+        get_elem? bytes.now (pos.old + 4) ≡ Some d →
+        get_elem? bytes.now (pos.old + 5) ≡ Some e →
+        get_elem? bytes.now (pos.old + 6) ≡ Some f →
+        get_elem? bytes.now (pos.old + 7) ≡ Some g →
+        get_elem? bytes.now (pos.old + 8) ≡ Some h →
+        id ≡ bit_and (of_big_endian [ a, b, c, d, e, f, g, h ]) 4611686018427387903 }
+    ensures accept_one {
+        (a : ℕ) → a < 64 → end < 64 → pos.old + 4 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 15 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some end →
+        get_elem? bytes.now (pos.old + 3) ≡ Some 0 →
+        id ≡ a → result ≡ true }
+    ensures accept_two {
+        (a b : ℕ) → 64 ≤ a → a < 128 → end < 64 → pos.old + 5 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 15 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some end →
+        get_elem? bytes.now (pos.old + 4) ≡ Some 0 →
+        id ≡ (a - 64) * 256 + b → result ≡ true }
+    ensures accept_four {
+        (a b c d : ℕ) → 128 ≤ a → a < 192 → end < 64 → pos.old + 7 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 15 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some c →
+        get_elem? bytes.now (pos.old + 4) ≡ Some d →
+        get_elem? bytes.now (pos.old + 5) ≡ Some end →
+        get_elem? bytes.now (pos.old + 6) ≡ Some 0 →
+        id ≡ bit_and (of_big_endian [ a, b, c, d ]) 1073741823 → result ≡ true }
+    ensures accept_eight {
+        (a b c d e f g h : ℕ) → 192 ≤ a → end < 64 → pos.old + 11 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 15 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some c →
+        get_elem? bytes.now (pos.old + 4) ≡ Some d →
+        get_elem? bytes.now (pos.old + 5) ≡ Some e →
+        get_elem? bytes.now (pos.old + 6) ≡ Some f →
+        get_elem? bytes.now (pos.old + 7) ≡ Some g →
+        get_elem? bytes.now (pos.old + 8) ≡ Some h →
+        get_elem? bytes.now (pos.old + 9) ≡ Some end →
+        get_elem? bytes.now (pos.old + 10) ≡ Some 0 →
+        id ≡ bit_and (of_big_endian [ a, b, c, d, e, f, g, h ]) 4611686018427387903 → result ≡ true }
+{
+    let i = *pos;
+    if end >= 64 || i >= bytes.len() || bytes[i] != 15 { return false; }
+    let mut next = i + 1;
+    if decode(bytes, &mut next) != Some(id) { return false; }
+    if bytes.len() - next < 2 || bytes[next] as usize != end || bytes[next + 1] != 0 {
+        return false;
+    }
+    *pos = next + 2;
+    true
+}
