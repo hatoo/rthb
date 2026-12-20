@@ -9,6 +9,7 @@ mod packet;
 mod http3;
 mod qpack;
 pub(crate) use http3::request;
+pub(crate) use packing::{compact, saves_packet};
 
 mod ffi {
     unsafe extern "C" {
@@ -477,7 +478,7 @@ impl Connection {
         let request = worker.request;
         let size = request.len() as u64;
         if size > self.max_stream_data { return None; }
-        let compact = packing::compact(request.len(), worker.budget.pool.parallel);
+        let compact = worker.budget.pool.compact_quic;
         let last_start = packing::last_start(request.len(), compact);
         while self.sent.len() < self.cwnd {
             // Reserve the budget and peer credit once, even when a long

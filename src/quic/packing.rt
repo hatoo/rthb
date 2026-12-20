@@ -4,7 +4,7 @@
 // and a length byte. The actual per-frame guard covers eight-byte IDs.
 #[inline]
 #[total]
-pub(super) fn compact(size: usize, streams: u32) -> bool
+pub(crate) fn compact(size: usize, streams: u32) -> bool
     ensures short { result ≡ true → size < 64 }
     ensures batch { result ≡ true → (size + 6) * streams ≤ 1104 }
     ensures eligible { size < 64 → (size + 6) * streams ≤ 1104 → result ≡ true }
@@ -22,4 +22,26 @@ pub(super) fn last_start(size: usize, compact: bool) -> usize
     ensures fragmented { compact ≡ false → result ≡ 1003 }
 {
     if compact && size < 64 { 1094 - size } else { 1003 }
+}
+
+// For larger batches, estimate how many whole frames fit in one fewer
+// packet than the 1,024-byte layout needs. Allow four extra bytes for
+// the conservative eight-byte ID check on the last frame of each packet.
+#[total]
+pub(crate) fn saves_packet(size: usize, streams: u32) -> bool
+    ensures short { result ≡ true → size < 64 }
+    ensures multiple { result ≡ true → 1104 < (size + 6) * streams }
+    ensures fits {
+        result ≡ true →
+        streams ≤ (((size + 6) * streams - 1) / 1024) * (1100 / (size + 6)) }
+    ensures eligible {
+        size < 64 → 1104 < (size + 6) * streams →
+        streams ≤ (((size + 6) * streams - 1) / 1024) * (1100 / (size + 6)) → result ≡ true }
+{
+    if size >= 64 { return false; }
+    let frame = size + 6;
+    let bytes = frame * streams as usize;
+    if bytes <= 1104 { return false; }
+    let packets = (bytes - 1) / 1024;
+    packets * (1100 / frame) >= streams as usize
 }

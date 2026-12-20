@@ -189,7 +189,10 @@ http {{
             # For these literal paths the HTTP/3 and QPACK fields add ten
             # bytes plus the authority. Cross the one-byte STREAM length
             # boundary and the transition to four-byte stream IDs.
-            for size, streams in ((63, 16), (63, 17), (64, 16)):
+            # With 34-byte requests, 52–54 frames fit in two compact
+            # packets but exceed the two original 1,024-byte budgets.
+            for size, streams in ((63, 16), (63, 17), (64, 16),
+                                  (34, 51), (34, 52), (34, 54), (34, 55)):
                 start += len(ports)
                 length = size - 10 - len(f"127.0.0.1:{port}")
                 path = "/logged?".ljust(length, "x")
