@@ -1,6 +1,7 @@
 """Measure local HTTP/1.1 throughput with 16 threads and 1,000 connections."""
 
 import argparse
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,7 @@ def measure(args, root, workers, cpus):
             server {{
                 listen 127.0.0.1:{port} reuseport;
                 location / {{ return 200 "hello, world!"; }}
+                location = /payload {{ root .; sendfile on; }}
             }}
         }}
     """)
@@ -56,9 +58,19 @@ def measure(args, root, workers, cpus):
         else:
             raise RuntimeError("nginx workers did not start")
         time.sleep(0.4)
+        path = "/" if args.body_bytes is None else "/payload"
+        if args.body_bytes is not None:
+            probe = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                probe.request("HEAD", path)
+                response = probe.getresponse()
+                if response.status != 200 or response.getheader("Content-Length") != str(args.body_bytes):
+                    raise RuntimeError("nginx did not serve the requested body size")
+            finally:
+                probe.close()
         output = subprocess.check_output([
             "./bazel-bin/rthb", "-t", "16", "-d", f"{args.seconds}s",
-            f"127.0.0.1:{port}", "/", "1000",
+            f"127.0.0.1:{port}", path, "1000",
         ], text=True, timeout=args.seconds + 15)
         if not re.search(r"requests=([1-9]\d*) 2xx=\1 other=0 io_errors=0\b", output):
             raise RuntimeError(output)
@@ -74,7 +86,10 @@ def main():
     parser.add_argument("--server-cpus", type=int, nargs="+", required=True)
     parser.add_argument("--runs", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=10)
+    parser.add_argument("--body-bytes", type=int, help="serve a file of this size using nginx sendfile")
     args = parser.parse_args()
+    if args.body_bytes is not None and args.body_bytes < 1:
+        parser.error("body size must be positive")
     cpus = sorted(os.sched_getaffinity(0))
     if args.seconds < 1 or args.runs < 1:
         parser.error("seconds and runs must be positive")
@@ -83,6 +98,9 @@ def main():
 
     results = {n: [] for n in [len(cpus), *args.server_cpus]}
     with tempfile.TemporaryDirectory() as directory:
+        if args.body_bytes is not None:
+            with (Path(directory) / "payload").open("wb") as f:
+                f.truncate(args.body_bytes)
         for i in range(args.runs):
             for n in reversed(results) if i % 2 else results:
                 rate = measure(args, Path(directory), len(cpus), cpus[-n:])

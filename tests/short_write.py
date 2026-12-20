@@ -28,7 +28,7 @@ def check(attempt, fault, skipped, large_first=False):
                         if large_first and i == 1:
                             # Exceed the read budget so the connection can switch
                             # to level-triggered reads before the next full GET.
-                            body = b"x" * (2 * 1024 * 1024)
+                            body = b"x" * (3 * 1024 * 1024)
                             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                             continue
                         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")

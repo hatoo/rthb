@@ -206,14 +206,15 @@ class Handler(socketserver.StreamRequestHandler):
                     self.wfile.write(ok)
             return
         if path == b"/alternate":
-            # Exercise the buffer boundary, the optional fifth read and
-            # a response that cannot fit even in five full reads.
+            # Exercise the buffer boundary, the extra reads and
+            # a response that cannot fit even in nine full reads.
             capacity = 260 * 1024
             sizes = (1, 300 * 1024, 256 * 1024, 256 * 1024 + 1,
-                     4 * capacity + 17, 5 * capacity + 17)
+                     4 * capacity + 17, 5 * capacity + 17,
+                     8 * capacity + 17, 9 * capacity + 17)
             with lock:
                 server.connections += 1
-            for i in range(12):
+            for i in range(2 * len(sizes)):
                 if i:
                     assert self.rfile.readline().startswith(b"GET /alternate ")
                     while self.rfile.readline() not in (b"\r\n", b""):
@@ -378,7 +379,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
-    check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
+    check("/alternate", 16, 1, 0, "2xx=16 other=0 io_errors=0", 1)
     check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
     for path in ("/vary/length", "/vary/transfer", "/vary/changed"):

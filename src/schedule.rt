@@ -61,22 +61,28 @@ pub(super) fn read_growth(current: usize, received: usize, plain_http1: bool) ->
     Some(if plain_http1 { 260 * 1024 } else { 256 * 1024 })
 }
 
-// Reserve the last read for a fixed-length body that fits in the buffer.
-// Zero also denotes an unknown length or a different parser phase.
+// Four ordinary reads followed by at most five more if a fixed body
+// can still fit. Recheck after short reads so a slow socket yields early.
 #[inline]
 #[total]
 pub(super) fn http1_reads_left(previous: u32, remaining: usize, capacity: usize) -> u32
-    ensures bounded { result ≤ 4 }
+    ensures bounded { result ≤ 8 }
     ensures stop { previous ≤ 1 → result ≡ 0 }
     ensures progress { 0 < previous → result < previous }
-    ensures ordinary { 3 ≤ previous → previous ≤ 5 → result + 1 ≡ previous }
-    ensures last { result ≡ 1 → previous ≡ 2 × 0 < remaining × remaining ≤ capacity }
-    ensures fits { previous ≡ 2 → 0 < remaining → remaining ≤ capacity → result ≡ 1 }
-    ensures unknown { previous ≡ 2 → remaining ≡ 0 → result ≡ 0 }
-    ensures large { previous ≡ 2 → capacity < remaining → result ≡ 0 }
+    ensures ordinary { 7 ≤ previous → previous ≤ 9 → result + 1 ≡ previous }
+    ensures extended {
+        previous ≤ 6 → 0 < result →
+        result + 1 ≡ previous × 0 < remaining × remaining ≤ result * capacity }
+    ensures fits {
+        2 ≤ previous → previous ≤ 6 → 0 < remaining →
+        remaining ≤ (previous - 1) * capacity → result + 1 ≡ previous }
+    ensures unknown { previous ≤ 6 → remaining ≡ 0 → result ≡ 0 }
 {
-    if previous == 2 && (remaining == 0 || remaining > capacity) { return 0; }
-    previous.min(5).saturating_sub(1)
+    let left = previous.min(9).saturating_sub(1);
+    if left <= 5 && (remaining == 0 || remaining > capacity.saturating_mul(left as usize)) {
+        return 0;
+    }
+    left
 }
 
 // Process ready reads before refilling a large batch. This decision is

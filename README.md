@@ -201,7 +201,7 @@ For plain HTTP/1.1, rthb tries the first GET immediately after initiating the no
 For plain HTTP/1.1, rthb starts each connection with edge-triggered reads and normally reads up to four times per socket per turn.
 When the socket accepts the next keep-alive GET in one write, a [verified predicate](src/epoll/transfer.rt) lets the worker retain either an edge-triggered or a level-triggered read-only watch. This avoids switching back and forth between the two modes on consecutive large responses. The send position is already at the end of the request and the last read recorded the current batch timestamp, so both values stay unchanged.
 After a short write, the worker waits for write readiness. A [verified offset check](src/epoll/transfer.rt) advances the send position by exactly the accepted byte count and rejects offsets beyond the request length. An interrupted or blocked write leaves the unsent bytes available for retry.
-If the socket runs out of data, the worker waits for the next event. After four reads, the [verified read budget](src/schedule.rt) allows a fifth read only when a fixed-length body has a positive number of bytes left that fits in the receive buffer. This can finish a response without changing epoll interest just to read the last few bytes. Once the budget runs out, the worker switches to level-triggered notifications so epoll reports any bytes still queued.
+If the socket runs out of data, the worker waits for the next event. After four reads, the [verified read budget](src/schedule.rt) permits up to five more reads if the remaining fixed-length body fits in that many buffers. The worker rechecks this condition after each read. For example, with two reads left and a 260 KiB buffer, the worker continues only if at most 520 KiB remains. This can avoid an epoll mode change for large responses, at the cost of a longer turn before other sockets are served. Once the budget runs out, the worker switches to level-triggered notifications so epoll reports any bytes still queued.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
@@ -259,7 +259,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The send batching predicate requires at least eight ready events and either TLS or plain HTTP/1.1 with Keep-Alive.
-- Each incomplete plain HTTP/1.1 read decrements the remaining read budget by one within its range of one to four. The calculation returns zero when the budget is exhausted.
+- Each incomplete plain HTTP/1.1 read reduces the budget, which starts at nine. After the fourth read, a positive result requires a known, nonzero body remainder no larger than the remaining read count times the buffer size.
 - The separate HTTP/1.1 batching wait calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
@@ -334,6 +334,8 @@ On Linux with nginx and `taskset`, run a loopback HTTP/1.1 Keep-Alive benchmark 
 python3 tests/peak.py --server-cpus 18 --runs 4 --seconds 10
 ```
 
+To test larger responses, add `--body-bytes 2097152` for a 2 MiB body. This option serves a temporary file with nginx `sendfile` and checks its Content-Length before each run.
+
 The script compares unrestricted placement with a temporary nginx instance limited to the highest-numbered 18 available logical CPUs. Both cases use one nginx worker per CPU available to the script. The client keeps its original CPU affinity. Each round reverses the run order. Only runs with all responses successful count toward peak and median RPS.
 
 Choose counts smaller than the number of available CPUs. For example, use `--server-cpus 16 18 20` on a 32-CPU host. The best placement depends on the host and workload. These results measure client and server throughput together.
@@ -342,7 +344,7 @@ Choose counts smaller than the number of available CPUs. For example, use `--ser
 
 After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
 
-`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on the first GET and the next two keep-alive GETs. It also checks that a full write after a 2 MiB response preserves read interest before a later write needs a retry.
+`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on the first GET and the next two keep-alive GETs. It also checks that a full write after a 3 MiB response preserves read interest before a later write needs a retry.
 
 `python3 tests/h2c.py` uses a local server to test HTTP/2 multiplexing, out-of-order responses, fragmented headers, PING, GOAWAY, and RST_STREAM.
 `python3 tests/tls.py` generates temporary certificates with the `openssl` command and tests HTTPS, HTTP/2 multiplexing, SNI, ALPN, and certificate errors locally.
