@@ -184,6 +184,7 @@ rthb automatically caps the thread count at the number of concurrent connections
 
 Each worker uses its own Linux epoll instance to manage connections, writes, and reads.
 Its reusable receive buffer starts at 64 KiB and grows to 256 KiB if a single read fills it.
+Plain HTTP/1.1 and h2c use Linux `recvfrom` on connected TCP sockets without requesting a peer address. The [verified result check](src/epoll/receive.rt) accepts exactly the byte counts from zero through the buffer capacity. Zero signals EOF. Negative results are errors, with separate handling for interrupted and would-block reads.
 At startup, rthb divides the connections evenly among workers. In fixed-count runs, each worker sends one request per assigned connection, then claims the remaining requests in batches of up to 64.
 The results include requests from all threads. Fixed-count runs report the wall-clock time for the entire run.
 

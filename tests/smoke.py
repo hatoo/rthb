@@ -1,7 +1,9 @@
 """Run from the project root after building //:rthb."""
 
 import select
+import socket
 import socketserver
+import struct
 import subprocess
 import threading
 import time
@@ -135,6 +137,13 @@ class Handler(socketserver.StreamRequestHandler):
                         pass
                 size = (1, 300 * 1024, 4 * 256 * 1024 + 17)[i % 3]
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
+            return
+        if path in (b"/body-fin", b"/body-reset"):
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody")
+            if path == b"/body-reset":
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                # Close before socketserver can send an orderly shutdown.
+                self.connection.close()
             return
         if path == b"/serial":
             # Split the CRLF and hold back the last body byte. A new GET must wait.
@@ -275,6 +284,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
+    check("/body-fin", 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     # Check the server's request count around the single-worker batching
     # threshold, including a partial last batch.

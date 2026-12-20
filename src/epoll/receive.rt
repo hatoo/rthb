@@ -1,0 +1,14 @@
+#![dialect(Rattle)]
+
+ghost { from RattleIntegers.Integer use pos, negsuc };
+
+// Linux returns a byte count (including zero for EOF) or a negative errno.
+#[inline]
+#[total]
+pub(super) fn count(answer: isize, capacity: usize) -> Option<usize>
+    ensures exact { (n : ℕ) → result ≡ Some n → answer ≡ pos n × n ≤ capacity }
+    ensures complete { (n : ℕ) → answer ≡ pos n → n ≤ capacity → result ≡ Some n }
+    ensures error { (n : ℕ) → answer ≡ negsuc n → result ≡ None }
+{
+    if answer < 0 || answer as usize > capacity { None } else { Some(answer as usize) }
+}

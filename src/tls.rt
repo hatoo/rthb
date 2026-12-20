@@ -1,5 +1,5 @@
 use crate::epoll::{self, Interest};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 
@@ -98,7 +98,7 @@ impl Transport {
     }
 
     pub fn read(&mut self, ep: u32, slot: u32, buf: &mut [u8]) -> Result<usize, ErrorKind> {
-        if self.handle == 0 { return self.tcp.read(buf).map_err(|e| e.kind()); }
+        if self.handle == 0 { return epoll::receive(&self.tcp, buf); }
         let rc = ffi::rthb_tls_read(self.handle, buf, &mut self.pending);
         self.retry_read = rc == WANT_WRITE;
         if rc >= 0 { Ok(rc as usize) }

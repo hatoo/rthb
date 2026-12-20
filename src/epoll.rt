@@ -120,3 +120,19 @@ pub fn datagrams(ep: u32, fd: u32, slot: u32) -> bool {
     let event = [EPOLLIN, 0, 0, 0, a, b, c, d, 0, 0, 0, 0];
     linux::epoll_ctl_add(ep, 1, fd, Some(&event)) == 0
 }
+
+mod receive;
+
+// Read from the connected socket without asking for a peer address.
+#[inline]
+pub fn receive(stream: &TcpStream, buf: &mut [u8]) -> Result<usize, std::io::ErrorKind> {
+    let rc = linux::recvfrom_no_address(stream.as_raw_fd() as u32, buf, 0, 0);
+    if let Some(n) = receive::count(rc, buf.len()) {
+        return Ok(n);
+    }
+    Err(match rc {
+        -11 => std::io::ErrorKind::WouldBlock, // EAGAIN
+        EINTR => std::io::ErrorKind::Interrupted,
+        _ => std::io::ErrorKind::Other,
+    })
+}
