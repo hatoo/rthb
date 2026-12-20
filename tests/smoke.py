@@ -105,6 +105,38 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
             return
+        if path.startswith(b"/vary/"):
+            with lock:
+                server.connections += 1
+                connection = server.connections
+            if connection > 1:
+                self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+                return
+            # Two different tails establish a shared prefix through Content-Length.
+            prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            for tail in (b"X-Id: a", b"X-Id: b"):
+                self.wfile.write(prefix + tail + b"\r\n\r\nOK")
+                assert self.rfile.readline().startswith(b"GET " + path + b" ")
+                while self.rfile.readline() not in (b"\r\n", b""):
+                    pass
+            if path == b"/vary/split":
+                self.wfile.write(prefix)
+                time.sleep(0.01)
+                self.wfile.write(b"Content-Length: 02\r\n\r\nOK")
+            elif path == b"/vary/close":
+                self.wfile.write(prefix + b"Connection: close\r\n\r\nOK")
+                # Keep the socket open so only the changed field prompts reconnect.
+                self.connection.settimeout(2)
+                assert not self.rfile.readline()
+            elif path == b"/vary/length":
+                self.wfile.write(prefix + b"Content-Length: 3\r\n\r\nOK")
+            elif path == b"/vary/transfer":
+                self.wfile.write(prefix + b"Transfer-Encoding: chunked\r\n\r\nOK")
+            elif path == b"/vary/resized":
+                self.wfile.write(prefix.replace(b"Length: 2", b"Length: 3") + b"\r\nNEW")
+            elif path == b"/vary/status":
+                self.wfile.write(prefix.replace(b"200", b"400") + b"\r\nOK")
+            return
         if path == b"/repeat-error":
             # An identical non-2xx header must keep its classification. A
             # change to the last byte of the header must invalidate the hit.
@@ -321,6 +353,12 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
+    check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
+    check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
+    for path in ("/vary/length", "/vary/transfer"):
+        check(path, 3, 1, 1, "2xx=2 other=0 io_errors=1", 1)
+    check("/vary/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
+    check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
     check("/repeat-error", 3, 1, 1, "2xx=0 other=2 io_errors=1")
     check("/same-headers", 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)

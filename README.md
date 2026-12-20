@@ -288,8 +288,10 @@ Both header paths use the same verified check for duplicate `Content-Length` fie
 For a fixed-length body, the parser consumes the rest of the current read in one step. The verified subtraction returns the exact number of bytes still needed and rejects a read containing more body bytes than remain.
 
 Each HTTP/1.1 worker can retain one parsed header block of up to 512 bytes, including the status line and final CRLF. This applies to reusable HTTP/1.1 responses with a positive fixed body length when the whole block arrives in the first read. The same logic runs after TLS decryption.
-At the start of a response, the [verified prefix check](src/http/scan.rt) requires an exact byte match and returns the number of body bytes in the current read. The worker still sends every GET and reads and checks the full body length each time. It stores no body bytes in the cache.
-When a different eligible header block arrives, the worker clears the entry and skips the next 32 comparisons to limit overhead when headers change frequently.
+If two eligible blocks differ but match through the first `Content-Length` line of the final response, the worker keeps just that prefix. This lets it reuse the status and length when a later field such as a request ID changes. The parser checks all subsequent fields on every response, including `Connection: close`, duplicate lengths and transfer encodings.
+If an eligible block differs within the retained prefix and no shorter prefix qualifies, the worker clears the entry and skips the next 32 comparisons.
+
+The [verified helpers](src/http/scan.rt) check that the shortened prefix is nonempty, lies strictly inside both blocks and matches byte for byte. On a cache hit, the suffix length is exactly the number of bytes left in the current read. The parser chooses the field boundary and handles the suffix as more headers or body data. The worker sends every GET and checks the full body length each time. It stores no body bytes in the cache.
 
 ### HTTP/1.1 connection reuse
 

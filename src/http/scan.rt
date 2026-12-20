@@ -127,11 +127,10 @@ fn identical(bytes: &[u8], previous: &[u8]) -> bool
     !bytes.is_empty() && bytes == previous
 }
 
-// On a hit the caller can consume exactly the bytes after the cached
-// header as body data, including when the body is still incomplete.
+// On a hit the suffix is either more fields or the start of the body.
 #[inline]
 #[total]
-pub(super) fn body_bytes(bytes: &[u8], header: &[u8]) -> Option<usize>
+pub(super) fn suffix_len(bytes: &[u8], header: &[u8]) -> Option<usize>
     ensures prefix { (n : ℕ) → result ≡ Some n → take (length header.now) bytes.now ≡ header.now }
     ensures size { (n : ℕ) → result ≡ Some n → 0 < length header.now × length header.now + n ≡ length bytes.now }
     ensures short { length bytes.now < length header.now → result ≡ None }
@@ -139,4 +138,16 @@ pub(super) fn body_bytes(bytes: &[u8], header: &[u8]) -> Option<usize>
     let n = header.len();
     if n == 0 || n > bytes.len() || !identical(&bytes[..n], header) { return None; }
     Some(bytes.len() - n)
+}
+
+// Only shorten a cached block at a complete field boundary supplied by
+// the parser. Both blocks must have exactly the same bytes up to it.
+#[inline]
+#[total]
+pub(super) fn shared_prefix(previous: &[u8], current: &[u8], end: usize) -> bool
+    ensures bounds { result ≡ true → 0 < end × end < length previous.now × end < length current.now }
+    ensures exact { result ≡ true → take end previous.now ≡ take end current.now }
+{
+    end > 0 && end < previous.len() && end < current.len()
+        && identical(&previous[..end], &current[..end])
 }

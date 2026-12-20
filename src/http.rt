@@ -22,20 +22,28 @@ pub struct HeaderCache {
     code: u32,
     length: usize,
     skip: u8,
+    partial: bool,
 }
 
 impl HeaderCache {
-    fn remember(&mut self, prefix: &[u8], code: u32, length: usize) {
+    fn remember(&mut self, prefix: &[u8], code: u32, length: usize, through_length: usize) {
         if prefix.len() > 512 { return; }
         if self.prefix.is_empty() {
             self.prefix.extend_from_slice(prefix);
-            self.code = code;
-            self.length = length;
+            self.partial = false;
+        } else if scan::shared_prefix(&self.prefix, prefix, through_length) {
+            // Two valid responses share the status and first Content-Length.
+            // Later fields can vary, so parse them again on every hit.
+            self.prefix.truncate(through_length);
+            self.partial = true;
         } else {
             // Limit comparisons and copies on changing headers.
             self.prefix.clear();
             self.skip = 32;
+            return;
         }
+        self.code = code;
+        self.length = length;
     }
 }
 
@@ -268,21 +276,27 @@ impl Response {
         // Only consider a prefix at the start of a new response. A body
         // fragment can contain an entire valid response as ordinary data.
         let fresh = matches!(self.phase, Phase::Status) && self.line.is_empty();
-        let candidate = if fresh && cache.skip != 0 {
+        let mut pos = 0;
+        let mut through_length = 0;
+        let mut candidate = if fresh && cache.skip != 0 {
             cache.skip -= 1;
             false
         } else { fresh };
         if candidate {
-            if let Some(available) = scan::body_bytes(bytes, &cache.prefix) {
+            if let Some(available) = scan::suffix_len(bytes, &cache.prefix) {
                 self.http11 = true;
                 self.code = cache.code;
                 self.has_length = true;
                 self.remaining = cache.length;
-                self.phase = Phase::Fixed;
-                return self.fixed(available);
+                if !cache.partial {
+                    self.phase = Phase::Fixed;
+                    return self.fixed(available);
+                }
+                self.phase = Phase::Headers;
+                pos = cache.prefix.len();
+                candidate = false;
             }
         }
-        let mut pos = 0;
         if bytes.is_empty() {
             match self.phase {
                 Phase::UntilClose => self.phase = Phase::Done,
@@ -318,13 +332,17 @@ impl Response {
                             self.end_headers()?;
                             if let Phase::Fixed = self.phase {
                                 if candidate && self.http11 && !self.close {
-                                    cache.remember(&bytes[..pos], self.code, self.remaining);
+                                    cache.remember(&bytes[..pos], self.code, self.remaining, through_length);
                                 }
                                 return self.fixed(bytes.len() - pos);
                             }
                             break;
                         }
                         self.header(&part[..len])?;
+                        // Interim responses reset the parser at the blank line.
+                        if through_length == 0 && self.has_length && self.code >= 200 {
+                            through_length = pos;
+                        }
                     }
                 }
                 _ => {
