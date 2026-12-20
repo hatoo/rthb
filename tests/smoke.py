@@ -47,6 +47,26 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
             return
+        if path == b"/repeat":
+            with lock:
+                server.connections += 1
+            ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+            # Change one status byte, then put the entire previous wire
+            # response inside a 400 body. Neither may count as a success.
+            for i in range(6):
+                if i:
+                    assert self.rfile.readline().startswith(b"GET /repeat ")
+                    while self.rfile.readline() not in (b"\r\n", b""):
+                        pass
+                if i == 2:
+                    self.wfile.write(ok.replace(b"200", b"400"))
+                elif i == 4:
+                    self.wfile.write(b"HTTP/1.1 400 Bad\r\nContent-Length: %d\r\n\r\n" % len(ok))
+                    time.sleep(0.01)
+                    self.wfile.write(ok)
+                else:
+                    self.wfile.write(ok)
+            return
         if path == b"/alternate":
             # Repeatedly switch between complete reads and bodies larger
             # than the maximum read buffer on the same keep-alive socket.
@@ -183,6 +203,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
+    check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     # Check the server's request count around the single-worker batching
     # threshold, including a partial last batch.
