@@ -25,3 +25,49 @@ pub(super) fn colons(bytes: &[u8]) -> u64
     let chunk = u8x16::from_slice(bytes);
     chunk.simd_eq(u8x16::splat(b':')).to_bitmask()
 }
+
+// Status codes always have three digits. Short Content-Length values
+// use the same decoder with leading ASCII zeroes supplied by the caller.
+#[inline]
+#[total]
+pub(super) fn decimal3(a: u8, b: u8, c: u8) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → n ≤ 999 }
+    ensures complete {
+        48 ≤ a → a ≤ 57 → 48 ≤ b → b ≤ 57 → 48 ≤ c → c ≤ 57 →
+        result ≡ Some ((a - 48) * 100 + (b - 48) * 10 + (c - 48)) }
+    ensures digits {
+        (n : ℕ) → result ≡ Some n → 48 ≤ a × a ≤ 57 × 48 ≤ b × b ≤ 57 × 48 ≤ c × c ≤ 57
+        × n ≡ (a - 48) * 100 + (b - 48) * 10 + (c - 48) }
+{
+    if a < 48 || a > 57 || b < 48 || b > 57 || c < 48 || c > 57 {
+        return None;
+    }
+    Some((a - 48) as u32 * 100 + (b - 48) as u32 * 10 + (c - 48) as u32)
+}
+
+// A field name must be nonempty (checked by the caller). Only its two
+// endpoints matter when checking whether trimming would shorten it.
+#[inline]
+#[total]
+pub(super) fn clean_edges(first: u8, last: u8) -> bool
+    ensures clean { result ≡ true → first ≢ 32 × first ≢ 9 × last ≢ 32 × last ≢ 9 }
+    ensures complete { first ≢ 32 → first ≢ 9 → last ≢ 32 → last ≢ 9 → result ≡ true }
+{
+    first != b' ' && first != b'\t' && last != b' ' && last != b'\t'
+}
+
+#[inline]
+#[total]
+pub(super) fn status(a: u8, b: u8, c: u8) -> Option<u32>
+    ensures accepted {
+        (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 999 × n ≢ 101
+        × 49 ≤ a × a ≤ 57 × 48 ≤ b × b ≤ 57 × 48 ≤ c × c ≤ 57
+        × n ≡ (a - 48) * 100 + (b - 48) * 10 + (c - 48) }
+    ensures complete {
+        49 ≤ a → a ≤ 57 → 48 ≤ b → b ≤ 57 → 48 ≤ c → c ≤ 57 →
+        (a - 48) * 100 + (b - 48) * 10 + (c - 48) ≢ 101 →
+        result ≡ Some ((a - 48) * 100 + (b - 48) * 10 + (c - 48)) }
+{
+    let code = decimal3(a, b, c)?;
+    if code < 100 || code == 101 { None } else { Some(code) }
+}

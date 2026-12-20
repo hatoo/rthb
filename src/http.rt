@@ -107,12 +107,17 @@ impl Response {
             line.iter().position(|&b| b == b':')?
         };
         let name = &line[..colon];
-        if name.is_empty() || trim(name).len() != name.len() {
+        if name.is_empty() || !scan::clean_edges(name[0], name[colon - 1]) {
             return None;
         }
         if name == b"Content-Length" || name.eq_ignore_ascii_case(b"content-length") {
             let value = trim(&line[colon + 1..]);
-            let length = number(value, 10)?;
+            let length = match value.len() {
+                1 => scan::decimal3(b'0', b'0', value[0])? as usize,
+                2 => scan::decimal3(b'0', value[0], value[1])? as usize,
+                3 => scan::decimal3(value[0], value[1], value[2])? as usize,
+                _ => number(value, 10)?,
+            };
             if self.has_length && self.remaining != length {
                 return None;
             }
@@ -156,10 +161,7 @@ impl Response {
                 if line.len() < 12 || (line.len() > 12 && line[12] != b' ') {
                     return None;
                 }
-                self.code = number(&line[9..12], 10)? as u32;
-                if self.code < 100 || self.code == 101 {
-                    return None;
-                }
+                self.code = scan::status(line[9], line[10], line[11])?;
                 self.phase = Phase::Headers;
             }
             Phase::Headers => {

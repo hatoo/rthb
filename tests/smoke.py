@@ -12,6 +12,17 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+# Fixtures cover both the short decimal path and the checked fallback.
+BAD_FIELDS = [
+    b" Content-Length: 0", b"Content-Length : 0",
+    b"\tContent-Length: 0", b"Content-Length\t: 0",
+    b"Content-Length:", b"Content-Length: /", b"Content-Length: 0:",
+    b"Content-Length: a00", b"Content-Length: 0a0", b"Content-Length: 00a",
+    b"Content-Length: 18446744073709551616",
+    b"Content-Length: 000\r\nContent-Length: 1",
+]
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         path = self.rfile.readline().split()[1]
@@ -22,6 +33,19 @@ class Handler(socketserver.StreamRequestHandler):
             headers.append(line.lower().strip())
         if path in (b"/reuse", b"/disable", b"/close", b"/short", b"/bad"):
             self.persist(path, headers)
+            return
+        if path.startswith(b"/status/"):
+            code = path.split(b"/")[-1]
+            self.wfile.write(b"HTTP/1.1 " + code + b" Test\r\nContent-Length: 0\r\n\r\n")
+            return
+        if path.startswith(b"/length/"):
+            length = path.split(b"/")[-1]
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length:\t" + length +
+                             b" \r\n\r\n" + b"x" * int(length))
+            return
+        if path.startswith(b"/bad-field/"):
+            field = BAD_FIELDS[int(path.split(b"/")[-1])]
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + field + b"\r\n\r\n")
             return
         if path == b"/lines":
             # Place LF in every lane of the second 32-byte block.
@@ -205,6 +229,14 @@ with Server(("127.0.0.1", 0), Handler) as server:
     server.requests = server.active = server.peak = 0
     check("/mixed", 30, 4, 1, "requests=30 2xx=10 other=10 io_errors=10", options=("-t", "3"))
     assert server.peak == 4 and server.requests == 30
+    for length in ("0", "9", "10", "99", "100", "007", "999", "1000"):
+        check("/length/" + length, 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    for index in range(len(BAD_FIELDS)):
+        check(f"/bad-field/{index}", 1, 1, 1, "2xx=0 other=0 io_errors=1")
+    for code in ("099", "101", "a00", "2/0", "20:", "20", "2000"):
+        check("/status/" + code, 1, 1, 1, "2xx=0 other=0 io_errors=1")
+    check("/status/299", 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    check("/status/300", 1, 1, 1, "2xx=0 other=1 io_errors=0")
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
     for path in ("/empty-name", "/missing-colon"):
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
