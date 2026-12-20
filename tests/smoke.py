@@ -378,8 +378,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     # Check the server's request count around the single-worker batching
-    # threshold, including a partial last batch.
-    for sockets in (7, 8, 64):
+    # threshold and the 64-event limit, including a partial last batch.
+    for sockets in (7, 8, 64, 65):
         server.received = 0
         count = 32 * sockets + 3
         check("/batch", count, sockets, 0, f"requests={count} 2xx={count} other=0 io_errors=0",

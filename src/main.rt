@@ -199,7 +199,7 @@ struct Worker<'a> {
     buf: Vec<u8>,
     headers: http::HeaderCache,
     now: Instant,
-    sends: Vec<u32>,
+    sends: schedule::Sends,
     defer: bool,
 }
 
@@ -241,8 +241,7 @@ impl Client for Connection {
         if done.success { worker.counts.success += 1; }
         else { worker.counts.other += 1; }
         if keep && !self.stream.pending && done.reusable && worker.budget.take() {
-            if worker.defer {
-                worker.sends.push(slot);
+            if worker.defer && worker.sends.push(slot) {
                 return true;
             }
             return self.flush(worker, slot);
@@ -284,7 +283,7 @@ fn run(ep: u32, addr: SocketAddr, request: &[u8], work: &Work, limit: u32, keep_
         buf: vec![0; INITIAL_READ],
         headers: http::HeaderCache::default(),
         now: Instant::now(),
-        sends: Vec::new(),
+        sends: schedule::Sends::new(),
         defer: false,
     };
     if work.http3 {

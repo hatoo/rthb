@@ -204,6 +204,9 @@ For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers p
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
 For HTTP/1.1 over TLS and plain HTTP/1.1 with Keep-Alive, each worker processes the reads in a batch of 8 or more epoll events before sending the next GET on each connection. This also applies to single-worker runs.
 It always waits for the response to finish before sending another request on the same connection.
+
+HTTP/1.1 and HTTP/3 workers store deferred sends in a [fixed-size stack](src/schedule.rt) of 64 connection IDs, matching the maximum epoll batch size. The verified operations preserve the capacity bound and return the most recently stored ID first. If the stack is full, the worker sends immediately.
+
 With plain HTTP/1.1 and Keep-Alive, a worker in a multi-worker run can also pause for 64 µs on the first empty poll after a batch if it has at least 32 occupied connection slots.
 This gives more sockets time to become readable together.
 

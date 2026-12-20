@@ -269,3 +269,51 @@ impl<'a> Budget<'a> {
         true
     }
 }
+
+ghost { from native.List use get_elem?, set };
+
+// Each event can defer at most one send. Keep the slot IDs in the worker
+// and drain them in reverse order after the batch.
+#[derive(Drop)]
+pub(super) struct Sends {
+    slots: [u32; 64],
+    len: usize,
+    ghost bounded: { len ≤ 64 },
+}
+
+impl Sends {
+    #[total]
+    pub(super) fn new() -> Sends
+        ensures empty { result.len ≡ 0 }
+    {
+        Sends { slots: [0; 64], len: 0 }
+    }
+
+    #[inline]
+    #[total]
+    pub(super) fn push(&mut self, slot: u32) -> bool
+        ensures saved {
+            result ≡ true → self.new.len ≡ self.old.len + 1 × self.new.len ≤ 64 ×
+            self.new.slots ≡ set self.old.slots self.old.len slot }
+        ensures full { result ≡ false → 64 ≤ self.old.len × self.new ≡ self.old }
+    {
+        if self.len >= self.slots.len() { return false; }
+        self.slots[self.len] = slot;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    #[total]
+    pub(super) fn pop(&mut self) -> Option<u32>
+        ensures last {
+            (slot : ℕ) → result ≡ Some slot → self.new.len + 1 ≡ self.old.len ×
+            get_elem? self.old.slots self.new.len ≡ Some slot }
+        ensures empty { result ≡ None → self.old.len ≡ 0 × self.new.len ≡ 0 }
+        ensures unchanged { self.new.slots ≡ self.old.slots }
+    {
+        if self.len == 0 { return None; }
+        self.len -= 1;
+        Some(self.slots[self.len])
+    }
+}

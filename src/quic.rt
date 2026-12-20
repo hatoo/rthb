@@ -524,7 +524,7 @@ impl Connection {
                 self.confirmed, self.partial, self.streams.len(), worker.budget.pool.parallel);
             self.transmit(2, frames, defer)?;
             if defer {
-                worker.sends.push(self.slot);
+                if !worker.sends.push(self.slot) { self.send_datagram()?; }
                 break;
             }
         }
