@@ -148,6 +148,7 @@ struct Work {
     batch: usize,
     parallel: u32,
     http2_scale: u32,
+    spare_cpus: bool,
     coalesce: bool,
     tls: bool,
     http3: bool,
@@ -272,6 +273,8 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
     let mut after_batch = false;
     let pool = worker.budget.pool;
     let batch_http1 = pool.coalesce && pool.parallel == 0;
+    let coalesce = pool.coalesce && (!pool.http3 ||
+        schedule::quic_scan(limit, pool.parallel, pool.spare_cpus));
     loop {
         // Reuse slots only after processing the entire previous event batch.
         while (!free.is_empty() || slots.len() < limit as usize) && worker.budget.take() {
@@ -321,7 +324,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         poll_budget = schedule::poll_budget(poll_budget, n);
         // Pause only on the first empty poll after a burst. HTTP/1.1
         // has one slot per socket, so no stream scan is needed.
-        if n == 0 && after_batch && pool.coalesce && !worker.budget.exhausted {
+        if n == 0 && after_batch && coalesce && !worker.budget.exhausted {
             let target = if batch_http1 {
                 schedule::http1_coalesce_target(slots.len(), free.len())
             } else {
@@ -408,20 +411,19 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
              keep_alive: bool, workers: u32, parallel: u32, tls: bool, http3: bool) -> (Counts, f64) {
     // Smaller runs use finer-grained reservations to keep workers occupied.
     let batch = schedule::batch_size(count.unwrap_or(limit), limit, workers);
-    // Query the affinity mask once, outside the event loop. If unavailable,
-    // keep the full worker multiplier used on contended hosts.
-    let http2_scale = if !http3 && parallel > 1 && workers > 4 {
-        let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
-        schedule::http2_scale(workers, cpus)
+    // Query affinity once. An unavailable mask selects the contended policy.
+    let cpus = if parallel > 1 && workers > 1 && (http3 || workers > 4) {
+        thread::available_parallelism().map(|n| n.get()).unwrap_or(0)
     } else {
-        workers
+        0
     };
     let pool = Work {
         next: AtomicUsize::new(limit as usize),
         total: count.map(|n| n as usize),
         batch,
         parallel,
-        http2_scale,
+        http2_scale: schedule::http2_scale(workers, cpus),
+        spare_cpus: schedule::spare_cpus(workers, cpus),
         tls,
         http3,
         coalesce: workers > 1 && (parallel > 1 || (parallel == 0 && !tls && keep_alive)),

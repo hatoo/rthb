@@ -53,8 +53,14 @@ pub(super) fn http1_coalesce_target(slots: usize, free: usize) -> usize
     if slots.saturating_sub(free) >= 32 { 64 } else { 0 }
 }
 
-// With at least two available logical CPUs per worker, shorter waits
-// allow the client to refill streams sooner without needing more threads.
+#[total]
+pub(super) fn spare_cpus(workers: u32, cpus: usize) -> bool
+    ensures contended { cpus < workers * 2 → result ≡ false }
+    ensures spare { workers * 2 ≤ cpus → result ≡ true }
+{
+    (workers as usize) * 2 <= cpus
+}
+
 #[total]
 pub(super) fn http2_scale(workers: u32, cpus: usize) -> u32
     ensures bounded { result ≤ workers }
@@ -63,7 +69,7 @@ pub(super) fn http2_scale(workers: u32, cpus: usize) -> u32
     ensures contended { cpus < workers * 2 → result ≡ workers }
     ensures spare { 4 ≤ workers → workers * 2 ≤ cpus → result ≡ 4 }
 {
-    if (workers as usize) * 2 <= cpus { workers.min(4) } else { workers }
+    if spare_cpus(workers, cpus) { workers.min(4) } else { workers }
 }
 
 // Use the startup multiplier only once the local batch is large enough.
@@ -85,6 +91,19 @@ pub(super) fn http2_coalesce_target(extra: usize, scale: u32) -> usize
         Some(total) => total.max(128).min(1000),
         None => 1000,
     }
+}
+
+// Decide once per worker. With spare CPUs, skip the scan and sleep
+// unless this worker could reach the dense UDP batching threshold.
+#[total]
+pub(super) fn quic_scan(sockets: u32, streams: u32, spare: bool) -> bool
+    ensures sparse { sockets * (streams - 1) < 32 → result ≡ false }
+    ensures eager { spare ≡ true → sockets * (streams - 1) < 1000 → result ≡ false }
+    ensures shared { spare ≡ false → 32 ≤ sockets * (streams - 1) → result ≡ true }
+    ensures dense { 1000 ≤ sockets * (streams - 1) → result ≡ true }
+{
+    let extra = sockets as usize * streams.saturating_sub(1) as usize;
+    extra >= if spare { 1000 } else { 32 }
 }
 
 // Even two sockets with 32 streams each can benefit from batching.

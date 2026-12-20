@@ -208,6 +208,11 @@ When epoll returns at least 8 events at once, the worker defers the final packet
 When multiple workers multiplex HTTP/2 or HTTP/3 streams, a worker can wait briefly to collect more responses if epoll has no events immediately after processing a batch.
 To calculate the wait time, each worker counts active streams across its connections, excluding the first stream on each connection.
 
+At startup, each HTTP/3 worker calculates its maximum additional stream count as `assigned connections × (streams per connection − 1)`.
+If the Linux CPU affinity mask allows at least two logical CPUs per worker, workers with a maximum below 1,000 skip both the socket scan and the batching wait.
+With fewer CPUs or an unknown affinity mask, the cutoff is 32. Workers at or above the cutoff use the live stream count in the table below.
+Blocking epoll waits remain available in all cases.
+
 | Additional streams | HTTP/2 (h2c or TLS) | HTTP/3 |
 |---:|---:|---:|
 | 0–11 | No wait | No wait |
@@ -234,6 +239,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The HTTP/1.1 batching calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
+- The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
 - In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.

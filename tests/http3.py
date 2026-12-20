@@ -183,7 +183,8 @@ http {{
                   connections=4, path="/test?a=1")
             # Compare 30 and 32 extra streams across two sockets per worker
             # with 32 on one socket. Finish with a partial batch.
-            for connections, parallel in ((4, 16), (4, 17), (2, 33)):
+            # Eight sockets per worker allow 992 or 1,000 extra streams.
+            for connections, parallel in ((4, 16), (4, 17), (2, 33), (16, 125), (16, 126)):
                 start = len((root / "requests.log").read_text().splitlines())
                 check(port, 2051, "-t", "2", "-p", str(parallel), connections=connections, path="/logged")
                 ports = (root / "requests.log").read_text().splitlines()[start:]
