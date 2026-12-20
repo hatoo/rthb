@@ -201,6 +201,7 @@ This gives more sockets time to become readable together.
 For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
+The [ACK range predicate](src/quic/ack.rt) is proved to match exactly the packet numbers in the inclusive range within the specified packet number space.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
 Once all active requests on a socket have completed, the worker immediately tries to open new streams. Level-triggered epoll reports any datagrams still queued on that socket.
 When epoll returns at least 8 events at once, the worker can send the last datagram for each ready socket after processing the entire event batch.

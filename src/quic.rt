@@ -2,6 +2,7 @@
 // UDP socket. Spaces 0, 1 and 2 are Initial, Handshake and Application.
 // Only packet protection and the TLS transcript are delegated to OpenSSL.
 mod wire;
+mod ack;
 mod varint;
 mod packet;
 mod http3;
@@ -242,12 +243,11 @@ impl Connection {
             let low = high.checked_sub(r.int()?)?;
             let old = self.sent.len();
             // Recover a frame buffer only once its packet is acknowledged.
-            if old == 1 && self.sent[0].level == level && self.sent[0].number >= low
-                && self.sent[0].number <= high && self.out.is_empty() {
+            if old == 1 && ack::covers(self.sent[0].level, self.sent[0].number, level, low, high) && self.out.is_empty() {
                 self.out = self.sent.pop()?.frames;
                 self.out.clear();
             } else {
-                self.sent.retain(|p| p.level != level || p.number < low || p.number > high);
+                self.sent.retain(|p| !ack::covers(p.level, p.number, level, low, high));
             }
             let acked = old - self.sent.len();
             if acked > 0 {

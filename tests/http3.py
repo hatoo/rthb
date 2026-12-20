@@ -219,6 +219,10 @@ http {{
                 check(relay, 2, path="/fragmented.bin")
             with loss(retry) as relay:
                 check(relay, 19, "-p", "3", path="/fragmented.bin")
+            # Keep multiple request packets in flight while ACKs release
+            # buffers and the missing first application packet is retried.
+            with loss(retry) as relay:
+                check(relay, 23, "-p", "4", path="/fragmented.bin?q=" + "b" * 2300)
             for flags in (["--http2"], ["--h2c"], ["--tls-resume"],
                           ["--disable-keep-alive", "-p", "2"]):
                 check(port, 1, *flags, result=2)

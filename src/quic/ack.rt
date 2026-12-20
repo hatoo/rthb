@@ -1,0 +1,12 @@
+// Packet numbers are only comparable within one QUIC packet number space.
+#![dialect(Rattle)]
+
+#[inline]
+#[total]
+pub(super) fn covers(space: usize, number: u64, level: usize, low: u64, high: u64) -> bool
+    ensures same_space { result ≡ true → space ≡ level }
+    ensures within_range { result ≡ true → low ≤ number × number ≤ high }
+    ensures complete { space ≡ level → low ≤ number → number ≤ high → result ≡ true }
+{
+    space == level && number >= low && number <= high
+}
