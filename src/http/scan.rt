@@ -92,3 +92,28 @@ pub(super) fn line_length(span: usize, last: u8) -> Option<usize>
 {
     if span == 0 || !line_fits(0, span) || last != b'\r' { None } else { Some(span - 1) }
 }
+
+// A fixed-length body must consume the entire suffix of this read.
+// There cannot be a following response without another request.
+#[inline]
+#[total]
+pub(super) fn fixed_left(remaining: usize, available: usize) -> Option<usize>
+    ensures exact { (n : ℕ) → result ≡ Some n → n + available ≡ remaining }
+    ensures complete { available ≤ remaining → result ≡ Some (remaining - available) }
+    ensures excess { remaining < available → result ≡ None }
+    ensures done { result ≡ Some 0 → remaining ≡ available }
+{
+    remaining.checked_sub(available)
+}
+
+// The direct and case-insensitive header paths share the same duplicate check.
+#[inline]
+#[total]
+pub(super) fn length_agrees(seen: bool, previous: usize, incoming: usize) -> bool
+    ensures first { seen ≡ false → result ≡ true }
+    ensures same { previous ≡ incoming → result ≡ true }
+    ensures consistent { seen ≡ true → result ≡ true → previous ≡ incoming }
+    ensures conflict { seen ≡ true → previous ≢ incoming → result ≡ false }
+{
+    !seen || previous == incoming
+}

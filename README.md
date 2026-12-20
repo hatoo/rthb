@@ -267,7 +267,8 @@ The model assumes the modification order and addition semantics of atomic operat
 ### HTTP/1.1 response parsing
 
 When reading status and header lines, rthb [scans for line feeds 32 bytes at a time using SIMD](src/http/scan.rt).
-For header lines at least 16 bytes long, rthb also checks the first 16 bytes for a colon in one SIMD operation. If none is found, it continues at byte 17.
+The parser recognizes the exact line `Connection: keep-alive` and the prefix `Content-Length:` followed by a space directly.
+For other header lines at least 16 bytes long, rthb checks the first 16 bytes for a colon in one SIMD operation. If none is found, it continues at byte 17.
 The [AnTT proof](proofs/Lib.antt) shows that each bit in the 32-byte LF mask and the 16-byte colon mask matches the corresponding byte comparison.
 The parser checks any remaining bytes individually and handles CRLF pairs split across reads.
 
@@ -277,6 +278,9 @@ The verified length check accepts a buffered prefix and a new fragment exactly w
 A [fixed-width decimal decoder](src/http/scan.rt) handles status codes and one- to three-digit `Content-Length` values. The caller pads short lengths with leading zeroes. Longer lengths still use checked arithmetic.
 The Rattle contracts prove that the decoder accepts exactly three ASCII digits and returns their decimal value. The status check also rejects values below 100 and protocol upgrades (101).
 For nonempty header names, a verified predicate checks the first and last bytes for spaces and tabs. These proofs cover the individual functions. The surrounding parser and its handling of fragmented data are exercised by [regression tests](tests/smoke.py).
+
+Both header paths use the same verified check for duplicate `Content-Length` fields. Repeated values must agree numerically.
+For a fixed-length body, the parser consumes the rest of the current read in one step. The verified subtraction returns the exact number of bytes still needed and rejects a read containing more body bytes than remain.
 
 ### HTTP/1.1 connection reuse
 

@@ -96,7 +96,34 @@ impl Response {
     }
 
     #[inline]
+    fn content_length(&mut self, value: &[u8]) -> Option<()> {
+        let length = match value.len() {
+            1 => scan::decimal3(b'0', b'0', value[0])? as usize,
+            2 => scan::decimal3(b'0', value[0], value[1])? as usize,
+            3 => scan::decimal3(value[0], value[1], value[2])? as usize,
+            _ => number(value, 10)?,
+        };
+        if !scan::length_agrees(self.has_length, self.remaining, length) {
+            return None;
+        }
+        self.has_length = true;
+        self.remaining = length;
+        Some(())
+    }
+
+    #[inline]
     fn header(&mut self, line: &[u8]) -> Option<()> {
+        // Exact matches already establish the field name and colon.
+        if line.first() == Some(&b'C') {
+            if line == b"Connection: keep-alive" {
+                self.keep = true;
+                return Some(());
+            }
+            let prefix = b"Content-Length: ";
+            if line.starts_with(prefix) {
+                return self.content_length(trim(&line[prefix.len()..]));
+            }
+        }
         // Most field names end within the first 16 bytes. Resume after
         // that block for longer names, including Transfer-Encoding.
         let colon = if line.len() >= 16 {
@@ -112,17 +139,7 @@ impl Response {
         }
         if name == b"Content-Length" || name.eq_ignore_ascii_case(b"content-length") {
             let value = trim(&line[colon + 1..]);
-            let length = match value.len() {
-                1 => scan::decimal3(b'0', b'0', value[0])? as usize,
-                2 => scan::decimal3(b'0', value[0], value[1])? as usize,
-                3 => scan::decimal3(value[0], value[1], value[2])? as usize,
-                _ => number(value, 10)?,
-            };
-            if self.has_length && self.remaining != length {
-                return None;
-            }
-            self.has_length = true;
-            self.remaining = length;
+            return self.content_length(value);
         } else if name == b"Connection" || name.eq_ignore_ascii_case(b"connection") {
             let value = trim(&line[colon + 1..]);
             if value == b"keep-alive" {
@@ -213,6 +230,14 @@ impl Response {
         Some(())
     }
 
+    #[inline]
+    fn fixed(&mut self, available: usize) -> Option<Option<bool>> {
+        self.remaining = scan::fixed_left(self.remaining, available)?;
+        if self.remaining != 0 { return Some(None); }
+        self.phase = Phase::Done;
+        Some(Some(self.code >= 200 && self.code < 300))
+    }
+
     // None means malformed or truncated. Some(None) means more bytes are needed.
     pub fn read(&mut self, bytes: &[u8]) -> Option<Option<bool>> {
         let mut pos = 0;
@@ -226,12 +251,13 @@ impl Response {
             match self.phase {
                 Phase::UntilClose => return Some(None),
                 Phase::Done => return None,
-                Phase::Fixed | Phase::ChunkData => {
+                Phase::Fixed => return self.fixed(bytes.len() - pos),
+                Phase::ChunkData => {
                     let n = self.remaining.min(bytes.len() - pos);
                     self.remaining -= n;
                     pos += n;
                     if self.remaining == 0 {
-                        self.phase = if self.chunked { Phase::ChunkEnd } else { Phase::Done };
+                        self.phase = Phase::ChunkEnd;
                     }
                 }
                 Phase::Headers if self.line.is_empty() => {
@@ -248,6 +274,9 @@ impl Response {
                         pos = end + 1;
                         if len == 0 {
                             self.end_headers()?;
+                            if let Phase::Fixed = self.phase {
+                                return self.fixed(bytes.len() - pos);
+                            }
                             break;
                         }
                         self.header(&part[..len])?;

@@ -20,6 +20,9 @@ BAD_FIELDS = [
     b"Content-Length: a00", b"Content-Length: 0a0", b"Content-Length: 00a",
     b"Content-Length: 18446744073709551616",
     b"Content-Length: 000\r\nContent-Length: 1",
+    b"content-length:0\r\nContent-Length: 1",
+    b"Content-Length: 0\r\nCONTENT-LENGTH:\t1",
+    b"Content-Length: 0\r\nTransfer-Encoding: chunked",
 ]
 
 
@@ -37,6 +40,10 @@ class Handler(socketserver.StreamRequestHandler):
         if path.startswith(b"/status/"):
             code = path.split(b"/")[-1]
             self.wfile.write(b"HTTP/1.1 " + code + b" Test\r\nContent-Length: 0\r\n\r\n")
+            return
+        if path == b"/equal-lengths":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length:  002\t\r\n"
+                             b"content-length:2\r\nContent-Length: 2\r\n\r\nOK")
             return
         if path.startswith(b"/length/"):
             length = path.split(b"/")[-1]
@@ -250,6 +257,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     assert server.peak == 4 and server.requests == 30
     for length in ("0", "9", "10", "99", "100", "007", "999", "1000"):
         check("/length/" + length, 1, 1, 0, "2xx=1 other=0 io_errors=0")
+    check("/equal-lengths", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     for index in range(len(BAD_FIELDS)):
         check(f"/bad-field/{index}", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     for code in ("099", "101", "a00", "2/0", "20:", "20", "2000"):

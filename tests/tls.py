@@ -51,7 +51,8 @@ def client(*options, count=1, connections=None, trusted=True, protocol="http/1.1
                     proc.kill()
             if resumed is not None:
                 assert f"tls_full={count - resumed} tls_resumed={resumed}" in out, out
-            if error:
+            # An empty diagnostic matches a parser error reported only in the counts.
+            if error is not None:
                 assert proc.returncode == 1 and error in err and "io_errors=1" in out, (out, err)
             else:
                 assert proc.returncode == 0 and f"2xx={count} other=0 io_errors=0" in out, (out, err)
@@ -81,6 +82,19 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert reader.readline() == b"Connection: keep-alive\r\n"
                 assert reader.readline() == b"\r\n"
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"x" * 100000)
+
+    # Each send is one short TLS record. Put the excess byte in the same
+    # read as the end of the declared body, including after a partial body.
+    for split in (False, True):
+        with client(error="") as (accept, _, _):
+            with accept() as conn:
+                assert conn.recv(1024).startswith(b"GET /test ")
+                prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nO"
+                if split:
+                    conn.sendall(prefix)
+                    conn.sendall(b"K!")
+                else:
+                    conn.sendall(prefix + b"K!")
 
     # A complete record and only part of the next encrypted record arrive
     # together. The second read can block even though SSL_has_pending was true.
