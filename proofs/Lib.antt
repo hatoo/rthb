@@ -6,7 +6,10 @@ from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
 from Rattle.core.specs.Numbers.Simd use bitmask, zip_with
 from Rattle.rthb.crate.needs use http-scan-colons-returns-clause-lanes-goal, http-scan-newlines-returns-clause-lanes-goal
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-from native.Bits use test_bit
+from native.Bits use test_bit, test_bit-bit_and, test_bit_def, zero-test_bit
+from Rattle.rthb.crate.needs use
+    epoll-event-closed-returns-clause-error-goal, epoll-event-closed-returns-clause-hangup-goal,
+    epoll-event-closed-returns-clause-fin-goal
 from native.Bool use eqb
 from native.List use
     take-add, take-append-drop, get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
@@ -49,3 +52,15 @@ mod _ ⦃this_target : ThisTarget⦄ where
   http-scan-identical-returns-clause-exact known hit =
     grind (take-append-drop known.loop-bytes.i known.args.bytes.now,
            take-append-drop known.loop-bytes.i known.args.previous.now)
+
+  pub epoll-event-closed-returns-clause-error {𝓁} : epoll-event-closed-returns-clause-error-goal {𝓁}
+  epoll-event-closed-returns-clause-error known set =
+    grind (test_bit-bit_and known.args.flags 8216 3, test_bit_def 8216 3, zero-test_bit 3)
+
+  pub epoll-event-closed-returns-clause-hangup {𝓁} : epoll-event-closed-returns-clause-hangup-goal {𝓁}
+  epoll-event-closed-returns-clause-hangup known set =
+    grind (test_bit-bit_and known.args.flags 8216 4, test_bit_def 8216 4, zero-test_bit 4)
+
+  pub epoll-event-closed-returns-clause-fin {𝓁} : epoll-event-closed-returns-clause-fin-goal {𝓁}
+  epoll-event-closed-returns-clause-fin known set =
+    grind (test_bit-bit_and known.args.flags 8216 13, test_bit_def 8216 13, zero-test_bit 13)

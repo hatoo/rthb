@@ -392,11 +392,12 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         // after the reads. Small batches benefit from immediate replies.
         worker.defer = schedule::batch_sends(n, pool.tls, pool.parallel, keep_alive);
         for i in 0..n {
-            let slot = events.slot(i);
+            let (flags, slot) = events.get(i);
             let id = slot as usize;
-            let keep = keep_alive && !events.closed(i);
+            let closed = epoll::event::closed(flags);
+            let keep = keep_alive && !closed;
             if let Some(conn) = &mut slots[id] {
-                if conn.event(worker, slot, events.readable(i), keep) {
+                if conn.event(worker, slot, epoll::event::readable(flags, closed), keep) {
                     continue;
                 }
             } else {

@@ -1,0 +1,52 @@
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? };
+ghost { from native.Bits use test_bit };
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+
+// EPOLLERR, EPOLLHUP and EPOLLRDHUP all fit in the low 16 bits.
+#[inline]
+#[total]
+pub(crate) fn closed(flags: u16) -> bool
+    ensures open { result ≡ false → bit_and flags 8216 ≡ 0 }
+    ensures terminal { result ≡ true → bit_and flags 8216 ≢ 0 }
+    ensures error { test_bit flags 3 ≡ true → result ≡ true }
+    ensures hangup { test_bit flags 4 ≡ true → result ≡ true }
+    ensures fin { test_bit flags 13 ≡ true → result ≡ true }
+{
+    flags & 0x2018 != 0
+}
+
+// A terminal event can carry the last readable bytes even without EPOLLIN.
+#[inline]
+#[total]
+pub(crate) fn readable(flags: u16, terminal: bool) -> bool
+    ensures drain { terminal ≡ true → result ≡ true }
+    ensures input { bit_and flags 1 ≢ 0 → result ≡ true }
+    ensures idle { terminal ≡ false → bit_and flags 1 ≡ 0 → result ≡ false }
+{
+    terminal | (flags & 1 != 0)
+}
+
+// x86_64 Linux packs each event into 12 bytes. The low word holds all
+// flags used by rthb and the low 32 bits of data hold the slot number.
+#[inline]
+#[total]
+pub(super) fn decode(bytes: &[u8; 768], i: usize) -> (u16, u32)
+    requires { i < 64 }
+    ensures flags {
+        (a b : ℕ) → get_elem? bytes.now (i * 12) ≡ Some a →
+        get_elem? bytes.now (i * 12 + 1) ≡ Some b →
+        result.0 ≡ of_little_endian [ a, b ] }
+    ensures slot {
+        (a b c d : ℕ) → get_elem? bytes.now (i * 12 + 4) ≡ Some a →
+        get_elem? bytes.now (i * 12 + 5) ≡ Some b →
+        get_elem? bytes.now (i * 12 + 6) ≡ Some c →
+        get_elem? bytes.now (i * 12 + 7) ≡ Some d →
+        result.1 ≡ of_little_endian [ a, b, c, d ] }
+{
+    let p = i * 12;
+    let flags = u16::from_le_bytes([bytes[p], bytes[p + 1]]);
+    let slot = u32::from_le_bytes([bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7]]);
+    (flags, slot)
+}

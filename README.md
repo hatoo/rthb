@@ -189,6 +189,8 @@ The [verified result check](src/epoll/transfer.rt) accepts exactly the byte coun
 At startup, rthb divides the connections evenly among workers. In fixed-count runs, each worker sends one request per assigned connection, then claims the remaining requests in batches of up to 64.
 The results include requests from all threads. Fixed-count runs report the wall-clock time for the entire run.
 
+The worker checks that `epoll_wait` returned at most 64 events. The [verified decoder](src/epoll/event.rt) reads the connection ID and the low 16 flag bits from each packed x86-64 Linux event. One mask detects `EPOLLERR`, `EPOLLHUP` and `EPOLLRDHUP`. These events prevent connection reuse and count as readable, so the client can process a final response that arrives with a FIN.
+
 After a batch of events, the worker checks epoll again immediately.
 If that check finds no events, the worker normally returns to a timed wait.
 During sustained activity it can retry once before waiting. This limits CPU usage when many workers share a core.

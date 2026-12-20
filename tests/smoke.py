@@ -218,6 +218,15 @@ class Handler(socketserver.StreamRequestHandler):
                 size = (1, 300 * 1024, 4 * 256 * 1024 + 17)[i % 3]
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
             return
+        if path == b"/fixed-fin":
+            with lock:
+                server.connections += 1
+            # Send the response with the FIN, without a Connection: close field.
+            self.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", socket.MSG_MORE)
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(2)
+            assert not self.rfile.readline()
+            return
         if path in (b"/body-fin", b"/body-reset"):
             self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody")
             if path == b"/body-reset":
@@ -374,6 +383,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     for path in ("/same-headers", "/same-excess"):
         check(path, 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
+    check("/fixed-fin", 8, 1, 0, "2xx=8 other=0 io_errors=0", 8)
     check("/body-fin", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
