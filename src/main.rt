@@ -267,8 +267,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
     let mut free = Vec::new();
     let mut events = epoll::Events::new();
     let mut sweep = Instant::now();
-    let mut polling = false;
-    let mut active = sweep;
+    let mut poll_budget = 0u32;
     let mut after_batch = false;
     loop {
         // Reuse slots only after processing the entire previous event batch.
@@ -296,6 +295,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
             }
             continue;
         }
+        let polling = poll_budget != 0;
         let mut wait_ms = if polling { 0 } else { 50 };
         if let Some(end) = deadline {
             // A zero-timeout poll already checks the clock on return.
@@ -315,10 +315,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         if let Some(end) = deadline {
             if now >= end { return; }
         }
-        if n > 0 {
-            active = now;
-        }
-        polling = n > 0 || now.duration_since(active).as_micros() < 500;
+        poll_budget = schedule::poll_budget(poll_budget, n);
         // On the first empty poll after a burst, let multiplexed responses
         // accumulate. Count only live streams beyond the first per socket,
         // respecting peer limits. Avoid delaying startup and the final drain.
@@ -344,7 +341,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
                 if delay != 0 {
                     thread::sleep(Duration::from_micros(delay));
                 }
-                polling = false;
+                poll_budget = 0;
             }
         }
         after_batch = n > 0;

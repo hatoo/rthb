@@ -26,6 +26,22 @@ pub(super) fn wait_ms(remaining: u128) -> u32
     remaining.min(50) as u32
 }
 
+// A ready batch earns an immediate poll. Only sustained activity pays
+// for retries after a miss. Two misses exhaust even a full budget.
+#[inline]
+#[total]
+pub(super) fn poll_budget(previous: u32, ready: usize) -> u32
+    ensures bounded { result ≤ 8 }
+    ensures active { 0 < ready → 0 < result }
+    ensures earn { 0 < ready → previous < 8 → result ≡ previous + 1 }
+    ensures full { 0 < ready → 8 ≤ previous → result ≡ 8 }
+    ensures miss { ready ≡ 0 → result ≤ 4 }
+    ensures stop { ready ≡ 0 → previous ≤ 4 → result ≡ 0 }
+    ensures spend { ready ≡ 0 → 4 ≤ previous → previous ≤ 8 → result + 4 ≡ previous }
+{
+    if ready == 0 { previous.min(8).saturating_sub(4) } else { previous.min(7) + 1 }
+}
+
 // Even at low multiplexing, a brief pause after an empty poll lets
 // several connections become readable together. Preserve the original
 // one-microsecond-per-stream policy above 128 extra streams.

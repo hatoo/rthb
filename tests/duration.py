@@ -57,6 +57,19 @@ with timed(["--duration", "200ms", "-t", "2"], (1, 1, 0), 2) as server:
 a.close()
 b.close()
 
+# Reuse one connection across two bursts separated by a full epoll timeout.
+# Leave the last request outstanding while the worker waits for the deadline.
+with timed(["-d", "200ms", "-t", "1"], (16, 0, 0), 1) as server:
+    sock, _ = server.accept()
+    sock.settimeout(1)
+    request(sock)
+    for i in range(16):
+        if i == 8:
+            time.sleep(0.060)
+        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        request(sock)
+sock.close()
+
 # Seven connections split across three workers. Keep each socket busy so
 # any eighth connection must be an over-allocation, not a replacement.
 with timed(["-d", "200ms", "-t", "3"], (7, 0, 0), 7) as server:

@@ -181,8 +181,9 @@ Its reusable receive buffer starts at 64 KiB and grows to 256 KiB if a single re
 At startup, rthb divides the connections evenly among workers. In fixed-count runs, each worker sends one request per assigned connection, then claims the remaining requests in batches of up to 64.
 The results include requests from all threads. Fixed-count runs report the wall-clock time for the entire run.
 
-While responses keep arriving, workers poll epoll repeatedly to reduce the overhead of sleeping and waking up.
-This increases CPU usage. After about 0.5 ms without events, workers go back to sleeping until the next event.
+After a batch of events, the worker checks epoll again immediately.
+If that check finds no events, the worker normally returns to a timed wait.
+During sustained activity it can retry once before waiting. This limits CPU usage when many workers share a core.
 
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
@@ -215,7 +216,8 @@ OS scheduling can extend the wait. Batching favors throughput and may delay proc
 The [scheduling code](src/schedule.rt) has proofs for the following calculations shared by all protocols.
 
 - Conversion to milliseconds succeeds exactly when the duration multiplied by the unit multiplier fits in a positive unsigned 64-bit integer.
-- In timed runs, the epoll timeout is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
+- Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
+- In timed runs, the timeout for a blocking epoll wait is the smaller of 50 ms and the remaining whole milliseconds. Workers skip the batching wait if it would equal or exceed the time remaining at the time of calculation.
 - Connection counts differ by at most one between workers. The [cumulative connection count specification](specs/Lib.antt) establishes that adding each worker’s share in order yields the requested total.
 - In fixed-count runs, workers reserve requests in batches of 1 to 64. The final batch is limited to the number of unassigned requests.
 
