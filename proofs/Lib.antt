@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
 from Rattle.core.specs.Numbers.Simd use bitmask, zip_with
-from Rattle.rthb.crate.needs use http-scan-newlines-returns-clause-lanes-goal
+from Rattle.rthb.crate.needs use http-scan-colons-returns-clause-lanes-goal, http-scan-newlines-returns-clause-lanes-goal
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from native.Bits use test_bit
 from native.Bool use eqb
@@ -14,17 +14,21 @@ from std.Path use ◌∙◌, ◌≡◌
 
 pub mod Reservations
 
--- The i-th mask bit tests the i-th byte of the original slice for LF.
-newline_lane : (xs : List ℕ) (i : ℕ) → 32 ≤ length xs → i < 32 →
-    test_bit (bitmask (zip_with eqb (take 32 xs) (replicate 32 10))) i ≡ eqb (get_or xs i 0) 10
-newline_lane xs i fits valid =
+-- The i-th mask bit tests the i-th byte of the original slice for the delimiter.
+delimiter_lane : (width byte : ℕ) (xs : List ℕ) (i : ℕ) → width ≤ length xs → i < width →
+    test_bit (bitmask (zip_with eqb (take width xs) (replicate width byte))) i ≡ eqb (get_or xs i 0) byte
+delimiter_lane width byte xs i fits valid =
     test_bit-bitmask _ i
-    ∙ get_or-zip_with eqb (take 32 xs) (replicate 32 10) i 0 0 false
-        (omega only (valid, length-take_of_le 32 xs fits))
-        (omega only (valid, length-replicate {A = ℕ} 32 10))
-    ∙ λ j. eqb (get_or-take 32 xs i 0 valid j) (get_or-replicate {A = ℕ} 10 0 32 valid j)
+    ∙ get_or-zip_with eqb (take width xs) (replicate width byte) i 0 0 false
+        (omega only (valid, length-take_of_le width xs fits))
+        (omega only (valid, length-replicate {A = ℕ} width byte))
+    ∙ λ j. eqb (get_or-take width xs i 0 valid j) (get_or-replicate {A = ℕ} byte 0 width valid j)
 
 mod _ ⦃this_target : ThisTarget⦄ where
   pub http-scan-newlines-returns-clause-lanes {𝓁} : http-scan-newlines-returns-clause-lanes-goal {𝓁}
   http-scan-newlines-returns-clause-lanes known i valid =
-    grind (newline_lane known.args.bytes.now i known.requires valid)
+    grind (delimiter_lane 32 10 known.args.bytes.now i known.requires valid)
+
+  pub http-scan-colons-returns-clause-lanes {𝓁} : http-scan-colons-returns-clause-lanes-goal {𝓁}
+  http-scan-colons-returns-clause-lanes known i valid =
+    grind (delimiter_lane 16 58 known.args.bytes.now i known.requires valid)

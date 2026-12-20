@@ -15,3 +15,13 @@ pub(super) fn newlines(bytes: &[u8]) -> u64
     let chunk = u8x32::from_slice(bytes);
     chunk.simd_eq(u8x32::splat(b'\n')).to_bitmask()
 }
+
+#[inline]
+#[total]
+pub(super) fn colons(bytes: &[u8]) -> u64
+    requires { 16 ≤ length bytes.now }
+    ensures lanes { (i : ℕ) → i < 16 → test_bit result i ≡ eqb (get_or bytes.now i 0) 58 }
+{
+    let chunk = u8x16::from_slice(bytes);
+    chunk.simd_eq(u8x16::splat(b':')).to_bitmask()
+}

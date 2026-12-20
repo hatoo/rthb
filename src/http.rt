@@ -97,7 +97,15 @@ impl Response {
 
     #[inline]
     fn header(&mut self, line: &[u8]) -> Option<()> {
-        let colon = line.iter().position(|&b| b == b':')?;
+        // Most field names end within the first 16 bytes. Resume after
+        // that block for longer names, including Transfer-Encoding.
+        let colon = if line.len() >= 16 {
+            let mask = scan::colons(line);
+            if mask != 0 { mask.trailing_zeros() as usize }
+            else { 16 + line[16..].iter().position(|&b| b == b':')? }
+        } else {
+            line.iter().position(|&b| b == b':')?
+        };
         let name = &line[..colon];
         if name.is_empty() || trim(name).len() != name.len() {
             return None;

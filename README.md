@@ -267,7 +267,8 @@ The model assumes the modification order and addition semantics of atomic operat
 ### HTTP/1.1 response parsing
 
 When reading status and header lines, rthb [scans for line feeds 32 bytes at a time using SIMD](src/http/scan.rt).
-The [AnTT proof](proofs/Lib.antt) shows that the low 32 bits of the mask match the results of comparing each input byte with LF.
+For header lines at least 16 bytes long, rthb also checks the first 16 bytes for a colon in one SIMD operation. If none is found, it continues at byte 17.
+The [AnTT proof](proofs/Lib.antt) shows that each bit in the 32-byte LF mask and the 16-byte colon mask matches the corresponding byte comparison.
 The parser checks any remaining bytes individually and handles CRLF pairs split across reads.
 
 ### HTTP/1.1 connection reuse

@@ -26,12 +26,18 @@ class Handler(socketserver.StreamRequestHandler):
         if path == b"/lines":
             # Place LF in every lane of the second 32-byte block.
             lines = b"".join(b"X: " + b"x" * (28 + i) + b"\r\n" for i in range(32))
+            # Exercise the first colon in every valid SIMD lane and past the block.
+            lines += b"".join(b"X" * i + b": value:with:colons\r\n" for i in range(1, 19))
             self.wfile.write(b"HTTP/1.1 200 OK\r\n" + lines + b"X-Long: " + b"x" * 8192 +
                              b"\r\nCoNtEnT-LeNgTh: 2\r\nConnection: Keep-Alive\r\n\r\nOK")
             assert self.rfile.readline().startswith(b"GET /lines ")
             while self.rfile.readline() not in (b"\r\n", b""):
                 pass
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            return
+        if path in (b"/empty-name", b"/missing-colon"):
+            field = b": no field name here" if path == b"/empty-name" else b"X" * 32
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + field + b"\r\nContent-Length: 0\r\n\r\n")
             return
         if path == b"/bare-lf":
             self.wfile.write(b"HTTP/1.1 200 OK\r\nX: " + b"x" * 29 +
@@ -200,6 +206,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/mixed", 30, 4, 1, "requests=30 2xx=10 other=10 io_errors=10", options=("-t", "3"))
     assert server.peak == 4 and server.requests == 30
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
+    for path in ("/empty-name", "/missing-colon"):
+        check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
