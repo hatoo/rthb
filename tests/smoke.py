@@ -47,6 +47,19 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
             return
+        if path == b"/alternate":
+            # Repeatedly switch between complete reads and bodies larger
+            # than the maximum read buffer on the same keep-alive socket.
+            with lock:
+                server.connections += 1
+            for i in range(12):
+                if i:
+                    assert self.rfile.readline().startswith(b"GET /alternate ")
+                    while self.rfile.readline() not in (b"\r\n", b""):
+                        pass
+                size = 300 * 1024 if i % 2 else 1
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
+            return
         if path == b"/serial":
             # Split the CRLF and hold back the last body byte. A new GET must wait.
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r")
@@ -169,6 +182,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
+    check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
     check("/serial", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     # Check the server's request count around the single-worker batching
     # threshold, including a partial last batch.

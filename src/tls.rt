@@ -43,6 +43,8 @@ impl Drop for Transport {
 }
 
 impl Transport {
+    pub fn plain(&self) -> bool { self.handle == 0 }
+
     pub fn start(ep: u32, slot: u32, addr: SocketAddr, tls: bool) -> Option<Transport> {
         let tcp = epoll::connect(addr)?;
         if !epoll::watch(ep, &tcp, slot, Interest::Connect) { return None; }

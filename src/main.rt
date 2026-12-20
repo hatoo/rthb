@@ -72,8 +72,8 @@ impl Connection {
         })
     }
 
-    // A reused socket is already watching EPOLLIN. Keep that interest when the
-    // entire next request fits in the send buffer, as is usual for a small GET.
+    // Use edge-triggered reads for the first chunk of plain HTTP/1.1.
+    // A completed response needs no further reads before the next GET.
     fn send(&mut self, ep: u32, slot: u32, request: &[u8], now: Instant) -> Outcome {
         match self.stream.write(ep, slot, &request[self.sent..]) {
             Ok(0) => return Outcome::Error,
@@ -88,7 +88,13 @@ impl Connection {
         }
         let done = self.sent == request.len();
         if !self.stream.blocked() {
-            let interest = if done { epoll::Interest::Read } else { epoll::Interest::Write };
+            let interest = if !done {
+                epoll::Interest::Write
+            } else if self.stream.plain() {
+                epoll::Interest::EdgeRead
+            } else {
+                epoll::Interest::Read
+            };
             if !self.stream.watch(ep, slot, interest) {
                 return Outcome::Error;
             }
@@ -113,10 +119,13 @@ impl Connection {
         }
         loop {
             let n = match self.stream.read(ep, slot, buf) {
+                Err(ErrorKind::Interrupted) if self.stream.plain() => continue,
                 Ok(n) => n,
                 Err(e) => return retry_or_error(e),
             };
-            if !self.stream.watch(ep, slot, epoll::Interest::Read) { return Outcome::Error; }
+            if !self.stream.plain() && !self.stream.watch(ep, slot, epoll::Interest::Read) {
+                return Outcome::Error;
+            }
             self.last_progress = now;
             let result = self.response.read(&buf[..n]);
             grow_buffer(buf, n);
@@ -126,6 +135,11 @@ impl Connection {
                 Some(Some(false)) => Outcome::Other,
                 Some(None) => {
                     if self.stream.pending { continue; }
+                    // Recheck any queued bytes via level-triggered epoll.
+                    // Keep one plain read per turn even for huge bodies.
+                    if !self.stream.watch(ep, slot, epoll::Interest::Read) {
+                        return Outcome::Error;
+                    }
                     Outcome::Pending
                 }
             };

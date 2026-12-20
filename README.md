@@ -191,6 +191,9 @@ After a batch of events, the worker checks epoll again immediately.
 If that check finds no events, the worker normally returns to a timed wait.
 During sustained activity it can retry once before waiting. This limits CPU usage when many workers share a core.
 
+For plain HTTP/1.1, rthb uses edge-triggered epoll for the first read of each response. If the response is incomplete, it switches to level-triggered notifications for the remaining bytes.
+This limits each socket to one successful read per turn while letting epoll report bytes already queued.
+
 For TLS over TCP, rthb enables OpenSSL read-ahead after the handshake. Workers process buffered records without waiting for another epoll event.
 If only part of a record has arrived, the worker handles other connections while waiting for the rest.
 For HTTP/1.1 over TLS and plain HTTP/1.1 with Keep-Alive, each worker processes the reads in a batch of 8 or more epoll events before sending the next GET on each connection. This also applies to single-worker runs.
