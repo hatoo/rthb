@@ -535,9 +535,9 @@ impl Connection {
                 Ok(n) => {
                     self.receive(&mut worker.buf[..n], &mut worker.counts, worker.now)?;
                     // Level-triggered epoll will report any queued datagrams.
-                    // Once the only response is complete, refill immediately
-                    // instead of probing the empty UDP receive queue.
-                    if worker.budget.pool.parallel == 1 && self.streams.is_empty() && self.next != 0 {
+                    // Refill as soon as the last active stream completes.
+                    // During the handshake keep draining until a request starts.
+                    if self.streams.is_empty() && self.next != 0 {
                         break;
                     }
                 }

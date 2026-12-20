@@ -178,6 +178,12 @@ http {{
             check(port, 5001, "-p", "100", path="/logged")
             ports = (root / "requests.log").read_text().splitlines()[start:]
             assert len(ports) == 5001 and len(set(ports)) == 1
+            # Refill pairs of short responses on one socket and finish
+            # with a single stream. Check for duplicate sends or reconnects.
+            start += len(ports)
+            check(port, 1025, "-p", "2", path="/logged")
+            ports = (root / "requests.log").read_text().splitlines()[start:]
+            assert len(ports) == 1025 and len(set(ports)) == 1
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")

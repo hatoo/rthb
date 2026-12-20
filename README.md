@@ -202,7 +202,7 @@ For HTTP/2, the worker processes buffered records and then opens new streams in 
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
-With one stream per connection, the worker stops reading from that socket for the current batch as soon as the response completes.
+Once all active requests on a socket have completed, the worker immediately tries to open new streams. Level-triggered epoll reports any datagrams still queued on that socket.
 When epoll returns at least 8 events at once, the worker defers the final packet of the next request until the end of the batch on connections with a confirmed handshake.
 
 When multiple workers multiplex HTTP/2 or HTTP/3 streams, a worker can wait briefly to collect more responses if epoll has no events immediately after processing a batch.
