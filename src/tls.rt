@@ -47,20 +47,42 @@ impl Transport {
 
     pub fn start(ep: u32, slot: u32, addr: SocketAddr, tls: bool) -> Option<Transport> {
         let tcp = epoll::connect(addr)?;
-        if !epoll::watch(ep, &tcp, slot, Interest::Connect) { return None; }
+        Self::register(ep, slot, tcp, tls, Interest::Write)
+    }
+
+    // A nonblocking connect can finish before the first epoll wait.
+    // A successful send establishes progress even on a short write.
+    pub fn start_plain_http1(ep: u32, slot: u32, addr: SocketAddr, request: &[u8]) -> Option<(Transport, usize)> {
+        let tcp = epoll::connect(addr)?;
+        let sent = match epoll::send(&tcp, request) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(ErrorKind::WouldBlock) | Err(ErrorKind::Interrupted) => 0,
+            Err(_) => return None,
+        };
+        let interest = if epoll::transfer::complete_write(sent, request.len()) {
+            Interest::EdgeRead
+        } else {
+            Interest::Write
+        };
+        Some((Self::register(ep, slot, tcp, false, interest)?, sent))
+    }
+
+    fn register(ep: u32, slot: u32, tcp: TcpStream, tls: bool, interest: Interest) -> Option<Transport> {
+        if !epoll::watch(ep, &tcp, slot, interest, true) { return None; }
         let handle = if tls {
             let h = ffi::rthb_tls_new(tcp.as_raw_fd(), slot);
             if h == 0 { return None; }
             h
         } else { 0 };
-        Some(Transport { tcp, handle, interest: Interest::Write, retry_write: 0,
+        Some(Transport { tcp, handle, interest, retry_write: 0,
                       retry_read: false, pending: false, failed: false })
     }
 
     pub fn watch(&mut self, ep: u32, slot: u32, interest: Interest) -> bool {
         if self.interest == interest { return true; }
         self.interest = interest;
-        epoll::watch(ep, &self.tcp, slot, interest)
+        epoll::watch(ep, &self.tcp, slot, interest, false)
     }
 
     fn wait_for(&mut self, ep: u32, slot: u32, rc: isize) -> bool {

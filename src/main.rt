@@ -61,17 +61,6 @@ struct Connection {
 }
 
 impl Connection {
-    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr) -> Option<Connection> {
-        let stream = Transport::start(ep, slot, addr, tls)?;
-        Some(Connection {
-            stream,
-            sent: 0,
-            response: http::Response::new(),
-            connecting: true,
-            last_progress: Instant::now(),
-        })
-    }
-
     // Use edge-triggered reads for the first chunk of plain HTTP/1.1.
     // A completed response needs no further reads before the next GET.
     fn send(&mut self, ep: u32, slot: u32, request: &[u8], now: Instant) -> Outcome {
@@ -227,8 +216,19 @@ trait Client {
 }
 
 impl Client for Connection {
-    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, _request: &[u8]) -> Option<Connection> {
-        Connection::start(ep, slot, tls, addr)
+    fn start(ep: u32, slot: u32, tls: bool, addr: SocketAddr, request: &[u8]) -> Option<Connection> {
+        let (stream, sent) = if tls {
+            (Transport::start(ep, slot, addr, true)?, 0)
+        } else {
+            Transport::start_plain_http1(ep, slot, addr, request)?
+        };
+        Some(Connection {
+            stream,
+            sent,
+            response: http::Response::new(),
+            connecting: sent == 0,
+            last_progress: Instant::now(),
+        })
     }
 
     fn event(&mut self, worker: &mut Worker<'_>, slot: u32, _readable: bool, keep: bool) -> bool {
