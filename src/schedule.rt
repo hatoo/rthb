@@ -53,9 +53,7 @@ pub(super) fn http1_coalesce_target(slots: usize, free: usize) -> usize
     if slots.saturating_sub(free) >= 32 { 64 } else { 0 }
 }
 
-// Even at low multiplexing, a brief pause after an empty poll lets
-// several connections become readable together. Preserve the original
-// one-microsecond-per-stream policy above 128 extra streams.
+// HTTP/2 over TLS and lightly multiplexed cleartext connections.
 #[inline]
 #[total]
 pub(super) fn coalesce_target(extra: usize) -> usize
@@ -68,6 +66,22 @@ pub(super) fn coalesce_target(extra: usize) -> usize
     if extra < 12 { return 0; }
     if extra >= 128 { return extra; }
     (extra * 4).max(64).min(128)
+}
+
+// For busy cleartext workers, estimate total concurrency from the local
+// active streams. Cap the pause even for uneven loads or large limits.
+#[inline]
+#[total]
+pub(super) fn h2c_coalesce_target(extra: usize, workers: u32) -> usize
+    ensures bounded { 128 ≤ result × result ≤ 1000 }
+    ensures floor { extra * workers ≤ 128 → result ≡ 128 }
+    ensures scaled { 128 ≤ extra * workers → extra * workers ≤ 1000 → result ≡ extra * workers }
+    ensures capped { 1000 ≤ extra * workers → result ≡ 1000 }
+{
+    match extra.checked_mul(workers as usize) {
+        Some(total) => total.max(128).min(1000),
+        None => 1000,
+    }
 }
 
 // Even two sockets with 32 streams each can benefit from batching.
