@@ -1,0 +1,25 @@
+#![dialect(Rattle)]
+
+// Estimate the whole batch using a four-byte stream ID, a type byte
+// and a length byte. The actual per-frame guard covers eight-byte IDs.
+#[inline]
+#[total]
+pub(super) fn compact(size: usize, streams: u32) -> bool
+    ensures short { result ≡ true → size < 64 }
+    ensures batch { result ≡ true → (size + 6) * streams ≤ 1104 }
+    ensures eligible { size < 64 → (size + 6) * streams ≤ 1104 → result ≡ true }
+{
+    size < 64 && (size + 6) * streams as usize <= 1104
+}
+
+// Leave 16 bytes for a typical ACK. Otherwise keep the original
+// 1,024-byte payload budget with 20 bytes for a fragment header.
+#[inline]
+#[total]
+pub(super) fn last_start(size: usize, compact: bool) -> usize
+    ensures fits { compact ≡ true → size < 64 → result + 10 + size + 16 ≡ 1120 }
+    ensures progress { 1003 ≤ result }
+    ensures fragmented { compact ≡ false → result ≡ 1003 }
+{
+    if compact && size < 64 { 1094 - size } else { 1003 }
+}

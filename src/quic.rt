@@ -3,6 +3,7 @@
 // Only packet protection and the TLS transcript are delegated to OpenSSL.
 mod wire;
 mod ack;
+mod packing;
 mod varint;
 mod packet;
 mod http3;
@@ -476,10 +477,12 @@ impl Connection {
         let request = worker.request;
         let size = request.len() as u64;
         if size > self.max_stream_data { return None; }
+        let compact = packing::compact(request.len(), worker.budget.pool.parallel);
+        let last_start = packing::last_start(request.len(), compact);
         while self.sent.len() < self.cwnd {
             // Reserve the budget and peer credit once, even when a long
             // request spans packets. Only the last stream can be partial.
-            while self.out.len() + 20 < PAYLOAD {
+            while self.out.len() <= last_start {
                 if self.partial == 0 {
                     if self.draining || self.streams.len() >= worker.budget.pool.parallel as usize
                         || self.next / 4 >= self.max_streams || self.next >= (1u64 << 62)
@@ -494,6 +497,13 @@ impl Connection {
                     self.streams.push(Response::new(self.next, WINDOW));
                     self.next += 4;
                     self.written += size;
+                }
+                if compact {
+                    self.out.push(11);
+                    put(&mut self.out, self.next - 4);
+                    self.out.push(size as u8);
+                    self.out.extend_from_slice(request);
+                    continue;
                 }
                 let start = self.partial;
                 let end = request.len().min(start + PAYLOAD - self.out.len() - 20);

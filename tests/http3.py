@@ -186,6 +186,16 @@ http {{
             check(port, 1025, "-p", "2", path="/logged")
             ports = (root / "requests.log").read_text().splitlines()[start:]
             assert len(ports) == 1025 and len(set(ports)) == 1
+            # For these literal paths the HTTP/3 and QPACK fields add ten
+            # bytes plus the authority. Cross the one-byte STREAM length
+            # boundary and the transition to four-byte stream IDs.
+            for size, streams in ((63, 16), (63, 17), (64, 16)):
+                start += len(ports)
+                length = size - 10 - len(f"127.0.0.1:{port}")
+                path = "/logged?".ljust(length, "x")
+                check(port, 4201, "-p", str(streams), path=path)
+                ports = (root / "requests.log").read_text().splitlines()[start:]
+                assert len(ports) == 4201 and len(set(ports)) == 1
             check(port, 10, "--disable-keep-alive", connections=2)
             check(port, 2048, "--server-name", "localhost", "-t", "2", "-p", "32",
                   connections=4, path="/test?a=1")

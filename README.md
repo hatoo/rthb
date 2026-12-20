@@ -201,6 +201,8 @@ This gives more sockets time to become readable together.
 For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
+When a full batch is estimated to fit in one packet, encoded requests shorter than 64 bytes use a single STREAM frame with a one-byte length. If the frame would cross the packing limit, it starts in the next packet.
+The [packing calculation](src/quic/packing.rt) reserves up to 10 bytes for the frame header and 16 bytes for an ACK within the 1,120-byte frame budget. Larger requests can span multiple packets.
 The [ACK range predicate](src/quic/ack.rt) is proved to match exactly the packet numbers in the inclusive range within the specified packet number space.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
 Once all active requests on a socket have completed, the worker immediately tries to open new streams. Level-triggered epoll reports any datagrams still queued on that socket.
