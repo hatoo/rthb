@@ -15,7 +15,7 @@ enum Phase {
 }
 
 // One bounded entry per worker. The key ends at the blank line or
-// the first Content-Length field. No body bytes are stored.
+// a complete field at or after Content-Length. No body bytes are stored.
 #[derive(Default)]
 pub struct HeaderCache {
     prefix: Vec<u8>,
@@ -31,16 +31,21 @@ impl HeaderCache {
         if self.prefix.is_empty() {
             self.prefix.extend_from_slice(prefix);
             self.partial = false;
-        } else if scan::shared_prefix(&self.prefix, prefix, through_length) {
-            // Two valid responses share the status and first Content-Length.
-            // Later fields can vary, so parse them again on every hit.
-            self.prefix.truncate(through_length);
-            self.partial = true;
         } else {
-            // Limit comparisons and copies on changing headers.
-            self.prefix.clear();
-            self.skip = 32;
-            return;
+            // On a miss, retain only whole fields shared by both responses.
+            // Check the proposed cut independently before changing the key.
+            let mut end = 0;
+            for i in 0..prefix.len().min(self.prefix.len()) {
+                if prefix[i] != self.prefix[i] { break; }
+                if prefix[i] == b'\n' { end = i + 1; }
+            }
+            if !scan::shared_prefix(&self.prefix, prefix, through_length, end) {
+                self.prefix.clear();
+                self.skip = 32;
+                return;
+            }
+            self.prefix.truncate(end);
+            self.partial = true;
         }
         self.code = code;
         self.length = length;

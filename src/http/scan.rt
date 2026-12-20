@@ -3,7 +3,7 @@
 use core::simd::prelude::*;
 
 ghost { from native.Bits use test_bit };
-ghost { from native.List use get_or };
+ghost { from native.List use get_or, get_elem? };
 ghost { from native.Bool use eqb };
 
 #[inline]
@@ -144,11 +144,14 @@ pub(super) fn suffix_len(bytes: &[u8], header: &[u8]) -> Option<usize>
 // the parser. Both blocks must have exactly the same bytes up to it.
 #[inline]
 #[total]
-pub(super) fn shared_prefix(previous: &[u8], current: &[u8], end: usize) -> bool
+pub(super) fn shared_prefix(previous: &[u8], current: &[u8], minimum: usize, end: usize) -> bool
     ensures bounds { result ≡ true → 0 < end × end < length previous.now × end < length current.now }
     ensures exact { result ≡ true → take end previous.now ≡ take end current.now }
+    ensures covers { result ≡ true → 0 < minimum × minimum ≤ end }
+    ensures boundary { result ≡ true → 2 ≤ end × get_elem? current.now (end - 2) ≡ Some 13 × get_elem? current.now (end - 1) ≡ Some 10 }
 {
-    end > 0 && end < previous.len() && end < current.len()
+    minimum > 0 && minimum <= end && end >= 2 && end < previous.len() && end < current.len()
+        && current[end - 2] == b'\r' && current[end - 1] == b'\n'
         && identical(&previous[..end], &current[..end])
 }
 

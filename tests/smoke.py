@@ -114,6 +114,8 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             # Two different tails establish a shared prefix through Content-Length.
             prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+            if path != b"/vary/length":
+                prefix += b"Connection: keep-alive\r\nX-Stable: abcd\r\n"
             for tail in (b"X-Id: a", b"X-Id: b"):
                 self.wfile.write(prefix + tail + b"\r\n\r\nOK")
                 assert self.rfile.readline().startswith(b"GET " + path + b" ")
@@ -123,6 +125,9 @@ class Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(prefix)
                 time.sleep(0.01)
                 self.wfile.write(b"Content-Length: 02\r\n\r\nOK")
+            elif path == b"/vary/changed":
+                # A previously stable field has become malformed.
+                self.wfile.write(prefix.replace(b"X-Stable:", b"X-Stable ") + b"X-Id: c\r\n\r\nOK")
             elif path == b"/vary/close":
                 self.wfile.write(prefix + b"Connection: close\r\n\r\nOK")
                 # Keep the socket open so only the changed field prompts reconnect.
@@ -356,7 +361,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/alternate", 12, 1, 0, "2xx=12 other=0 io_errors=0", 1)
     check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
-    for path in ("/vary/length", "/vary/transfer"):
+    for path in ("/vary/length", "/vary/transfer", "/vary/changed"):
         check(path, 3, 1, 1, "2xx=2 other=0 io_errors=1", 1)
     check("/vary/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
