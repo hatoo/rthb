@@ -120,11 +120,34 @@ pub(super) fn length_agrees(seen: bool, previous: usize, incoming: usize) -> boo
 
 #[inline]
 #[total]
+fn scalar(bytes: &[u8], previous: &[u8]) -> bool
+    ensures exact { result ≡ true → bytes.now ≡ previous.now }
+{
+    bytes == previous
+}
+
+#[inline]
+#[total]
+fn block(bytes: &[u8], previous: &[u8]) -> bool
+    requires { 32 ≤ length bytes.now × 32 ≤ length previous.now }
+    ensures exact { result ≡ true → take 32 bytes.now ≡ take 32 previous.now }
+{
+    u8x32::from_slice(bytes) == u8x32::from_slice(previous)
+}
+
+#[inline]
+#[total]
 fn identical(bytes: &[u8], previous: &[u8]) -> bool
     ensures exact { result ≡ true → bytes.now ≡ previous.now }
     ensures nonempty { result ≡ true → 0 < length bytes.now }
 {
-    !bytes.is_empty() && bytes == previous
+    if bytes.is_empty() || bytes.len() != previous.len() { return false; }
+    let mut i = 0;
+    while bytes.len() - i >= 32 {
+        if !block(&bytes[i..], &previous[i..]) { return false; }
+        i += 32;
+    }
+    scalar(&bytes[i..], &previous[i..])
 }
 
 // On a hit the suffix is either more fields or the start of the body.

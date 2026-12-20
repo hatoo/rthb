@@ -1,8 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use None, Some, length, ℕ, ◌-◌, ◌<◌, ◌≢◌, ◌≤◌
-from Rattle.rthb.crate.given use h2-frames-locate-given, h2-frames-parse-given, hpack-decode-status-given
+from RattleGenerated.Prelude use take, ◌≡◌, None, Some, length, ℕ, ◌-◌, ◌<◌, ◌≢◌, ◌≤◌
+from Rattle.rthb.crate.given use http-scan-identical-given, h2-frames-locate-given, h2-frames-parse-given, hpack-decode-status-given
 from native.List use get_elem?
 
 abbrev pub h2-frames-parse {𝓁} : h2-frames-parse-given {𝓁, _}
@@ -21,4 +21,12 @@ abbrev pub hpack-decode-status {𝓁} : hpack-decode-status-given {𝓁, _}
 hpack-decode-status = record {
   loop-pos = λ now. now.pos ≤ length now.block.now;
   loop-pos-measure = λ now. length now.block - now.pos;
+}
+
+
+abbrev pub http-scan-identical {𝓁} : http-scan-identical-given {𝓁, _}
+http-scan-identical = record {
+  loop-bytes = λ now. now.i ≤ length now.bytes.now ×
+    take now.i now.bytes.now ≡ take now.i now.previous.now;
+  loop-bytes-measure = λ now. length now.bytes - now.i;
 }

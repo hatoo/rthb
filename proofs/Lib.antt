@@ -1,5 +1,5 @@
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
-from Rattle.rthb.crate.needs use http-scan-identical-returns-clause-exact-goal
+from Rattle.rthb.crate.needs use http-scan-scalar-returns-clause-exact-goal, http-scan-identical-loop-bytes-preserved-goal, http-scan-identical-returns-clause-exact-goal
 from RattleGenerated.Prelude use ThisTarget
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
@@ -9,7 +9,7 @@ from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from native.Bits use test_bit
 from native.Bool use eqb
 from native.List use
-    get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
+    take-add, take-append-drop, get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
 from std.Bool use false
 from std.List use List
 from std.Path use ◌∙◌, ◌≡◌
@@ -35,7 +35,17 @@ mod _ ⦃this_target : ThisTarget⦄ where
   http-scan-colons-returns-clause-lanes known i valid =
     grind (delimiter_lane 16 58 known.args.bytes.now i known.requires valid)
 
-  pub http-scan-identical-returns-clause-exact {𝓁} : http-scan-identical-returns-clause-exact-goal {𝓁}
-  http-scan-identical-returns-clause-exact known hit =
+  pub http-scan-scalar-returns-clause-exact {𝓁} : http-scan-scalar-returns-clause-exact-goal {𝓁}
+  http-scan-scalar-returns-clause-exact known hit =
     same_if_list_eq eqb known.args.bytes.now known.args.previous.now
         (grind (known, hit)) (λ x y same. grind only same)
+
+  pub http-scan-identical-loop-bytes-preserved {𝓁} : http-scan-identical-loop-bytes-preserved-goal {𝓁}
+  http-scan-identical-loop-bytes-preserved known =
+    grind (take-add known.loop-bytes.i 32 known.args.bytes.now,
+           take-add known.loop-bytes.i 32 known.args.previous.now)
+
+  pub http-scan-identical-returns-clause-exact {𝓁} : http-scan-identical-returns-clause-exact-goal {𝓁}
+  http-scan-identical-returns-clause-exact known hit =
+    grind (take-append-drop known.loop-bytes.i known.args.bytes.now,
+           take-append-drop known.loop-bytes.i known.args.previous.now)
