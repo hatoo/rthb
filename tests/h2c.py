@@ -221,6 +221,33 @@ with client(4, (2, 2, 0), "-p", "4") as server:
                      frame(1, 4, 5, b"\x88") + frame(0, 1, 5) +
                      frame(0, 1, 3, b"end"))
 
+# Ordered small pairs can be counted together. The 256-byte lengths
+# and a non-200 status must still reach the full parser unchanged.
+with client(6, (5, 1, 0), "-p", "6") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in range(3, 12, 2):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(1, 4, 1, b"\x88") + frame(0, 1, 1) +
+                     frame(1, 4, 3, b"\x88" + b"\x8f" * 254) + frame(0, 1, 3, b"x" * 255))
+        conn.sendall(frame(1, 4, 5, b"\x88") + frame(0, 1, 5, b"x" * 256) +
+                     frame(1, 4, 7, b"\x88" + b"\x8f" * 255) + frame(0, 1, 7, b"x") +
+                     frame(1, 4, 9, b"\x8d") + frame(0, 1, 9, b"missing") +
+                     frame(1, 4, 11, b"\x88") + frame(0, 1, 11, b"done"))
+
+# The first pair is valid. The second DATA frame repeats the old ID,
+# so the second stream is still outstanding when the connection fails.
+with client(2, (1, 0, 1), "-p", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        conn.sendall(frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"done") +
+                     frame(1, 4, 3, b"\x88") + frame(0, 1, 1, b"wrong"))
+
 # Complete a prefix in order, promote a later stream before its
 # predecessor, then refill with both kinds of stream still active.
 # GOAWAY keeps a partial response and an untouched stream.
@@ -294,6 +321,24 @@ with client(2, (2, 0, 0), "-p", "2") as server:
         conn.sendall(frame(0, 0, 1, b"x" * 16384) * 511)
         conn.sendall(frame(1, 4, 3, b"\x88") + frame(0, 1, 3, b"y" * 16384))
         assert read_frame(reader) == (8, 0, 0, struct.pack("!I", 8 * 1024 * 1024))
+        conn.sendall(frame(0, 1, 1))
+
+# Stop a run of ordered pairs at the first WINDOW_UPDATE threshold.
+# The next pair contributes only to the following credit interval.
+with client(4, (4, 0, 0), "-p", "4") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0) + frame(1, 4, 1, b"\x88"))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in (3, 5, 7):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(0, 0, 1, b"x" * 16384) * 511 +
+                     frame(0, 0, 1, b"x" * 16381) + frame(6, 0, 0, b"boundary"))
+        assert read_frame(reader) == (6, 1, 0, b"boundary")
+        conn.sendall(frame(1, 4, 3, b"\x88") + frame(0, 1, 3, b"ab") +
+                     frame(1, 4, 5, b"\x88") + frame(0, 1, 5, b"abc") +
+                     frame(1, 4, 7, b"\x88") + frame(0, 1, 7, b"abcd"))
+        assert read_frame(reader) == (8, 0, 0, struct.pack("!I", 8 * 1024 * 1024 + 2))
         conn.sendall(frame(0, 1, 1))
 
 # Keep stream 1 live while 3,5,... finish. The new IDs

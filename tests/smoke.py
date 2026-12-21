@@ -197,14 +197,18 @@ class Handler(socketserver.StreamRequestHandler):
             with lock:
                 server.connections += 1
             ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-            # Change one status byte, then put the entire previous wire
-            # response inside a 400 body. Neither may count as a success.
-            for i in range(6):
+            # A cached 200 can also appear in a split 400 reason phrase
+            # or in a 400 body. Neither may count as a success.
+            for i in range(7):
                 if i:
                     assert self.rfile.readline().startswith(b"GET /repeat ")
                     while self.rfile.readline() not in (b"\r\n", b""):
                         pass
-                if i == 2:
+                if i == 1:
+                    self.wfile.write(b"HTTP/1.1 400 ")
+                    time.sleep(0.01)
+                    self.wfile.write(ok)
+                elif i == 2:
                     self.wfile.write(ok.replace(b"200", b"400"))
                 elif i == 4:
                     self.wfile.write(b"HTTP/1.1 400 Bad\r\nContent-Length: %d\r\n\r\n" % len(ok))
@@ -405,7 +409,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
         check(f"/repeat-error/{size}", 3, 1, 1, "2xx=0 other=2 io_errors=1")
     for path in ("/same-headers", "/same-excess", "/split-excess"):
         check(path, 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
-    check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
+    check("/repeat", 7, 1, 1, "2xx=4 other=3 io_errors=0", 1)
     check("/fixed-fin", 8, 1, 0, "2xx=8 other=0 io_errors=0", 8)
     check("/body-fin", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/body-reset", 1, 1, 1, "2xx=0 other=0 io_errors=1")

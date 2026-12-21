@@ -222,3 +222,32 @@ pub(super) fn finish_wide(bytes: &[u8], pos: &mut usize, id: u64, end: usize) ->
     *pos = next + 3;
     true
 }
+
+// After a STREAM ID with OFF and LEN set, a zero offset followed
+// by a two-byte length needs only one bounds check for both fields.
+#[inline]
+#[total]
+pub(super) fn initial_length(bytes: &[u8], pos: &mut usize) -> Option<usize>
+    ensures miss { result ≡ None → pos.new ≡ pos.old }
+    ensures fields {
+        (n : ℕ) → result ≡ Some n → pos.new ≡ pos.old + 3 ×
+        pos.new ≤ length bytes.now × get_elem? bytes.now pos.old ≡ Some 0 × n < 16384 }
+    ensures length_value {
+        (n a b : ℕ) → result ≡ Some n →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        64 ≤ a × a < 128 × n ≡ (a - 64) * 256 + b }
+    ensures complete {
+        (a b : ℕ) → pos.old + 3 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 0 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        64 ≤ a → a < 128 → result ≡ Some ((a - 64) * 256 + b) }
+{
+    let i = *pos;
+    if bytes.len().saturating_sub(i) < 3 || bytes[i] != 0 { return None; }
+    let a = bytes[i + 1] as usize;
+    if a < 64 || a >= 128 { return None; }
+    *pos = i + 3;
+    Some((a - 64) * 256 + bytes[i + 2] as usize)
+}

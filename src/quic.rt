@@ -427,8 +427,16 @@ impl Connection {
                 7 => { r.field()?; }
                 8..=15 => {
                     let id = r.int()?;
-                    let offset = if tag & 4 != 0 { r.int()? } else { 0 };
-                    let data = if tag & 2 != 0 { r.field()? } else { r.take(r.left())? };
+                    let (offset, data) = if tag & 6 == 6 {
+                        match varint::initial_length(r.bytes, &mut r.pos) {
+                            Some(len) => (0, r.take(len)?),
+                            None => (r.int()?, r.field()?),
+                        }
+                    } else {
+                        let offset = if tag & 4 != 0 { r.int()? } else { 0 };
+                        let data = if tag & 2 != 0 { r.field()? } else { r.take(r.left())? };
+                        (offset, data)
+                    };
                     self.stream(id, offset, data, tag & 1 != 0, &mut r, counts)?;
                 }
                 16 => self.max_data = self.max_data.max(r.int()?),

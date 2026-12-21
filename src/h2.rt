@@ -359,6 +359,25 @@ impl Session {
             self.receive(DATA, data.flags, data.id, &[], data.size, counts)?;
             bytes = &bytes[used..];
         }
+        // Coalesce ordered, complete responses up to the next WINDOW_UPDATE.
+        // Anything else stays intact for the streaming parser.
+        if self.settings && self.continuation == 0 {
+            let mut id = self.first;
+            let mut credit = 0usize;
+            let remaining = (WINDOW / 2 - self.consumed) as usize;
+            while id < self.next && credit < remaining {
+                let mut data = 0;
+                let used = frames::compact(bytes, id, &mut data);
+                if used == 0 { break; }
+                bytes = &bytes[used..];
+                credit += data;
+                id += 2;
+            }
+            counts.success += frames::pending(self.first, id) as u64;
+            self.first = id;
+            Self::account_data(&mut self.consumed, &mut self.out, credit);
+            if bytes.is_empty() { return Some(()); }
+        }
         let used = frames::parse(self, bytes, counts)?;
         self.partial.extend_from_slice(&bytes[used..]);
         Some(())

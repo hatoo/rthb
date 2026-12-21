@@ -4,6 +4,7 @@ mod scan;
 #[derive(Clone, Copy)]
 enum Phase {
     Status,
+    StatusFragment,
     Headers,
     Fixed,
     UntilClose,
@@ -233,7 +234,7 @@ impl Response {
     #[inline]
     fn next_line(&mut self, line: &[u8]) -> Option<()> {
         match self.phase {
-            Phase::Status => {
+            Phase::Status | Phase::StatusFragment => {
                 self.http11 = line.starts_with(b"HTTP/1.1 ");
                 if !self.http11 && !line.starts_with(b"HTTP/1.0 ") {
                     return None;
@@ -299,12 +300,8 @@ impl Response {
         }
         // Only consider a prefix at the start of a new response. A body
         // fragment can contain an entire valid response as ordinary data.
-        let fresh = matches!(self.phase, Phase::Status) && self.line.is_empty();
         let mut pos = 0;
-        let mut candidate = if fresh && cache.skip != 0 {
-            cache.skip -= 1;
-            false
-        } else { fresh };
+        let mut candidate = matches!(self.phase, Phase::Status);
         if candidate {
             if let Some(available) = scan::suffix_len(bytes, &cache.prefix) {
                 if !cache.partial {
@@ -324,6 +321,11 @@ impl Response {
                 }
                 self.phase = Phase::Headers;
                 pos = cache.prefix.len();
+                candidate = false;
+            } else if cache.skip != 0 {
+                // Backoff always clears the prefix, so only misses need
+                // to inspect the counter.
+                cache.skip -= 1;
                 candidate = false;
             }
         }
@@ -392,6 +394,11 @@ impl Response {
                         return None;
                     }
                     if pos == bytes.len() {
+                        // Encode freshness in the phase so a complete hit
+                        // never has to load the line buffer's length.
+                        if matches!(self.phase, Phase::Status) {
+                            self.phase = Phase::StatusFragment;
+                        }
                         self.line.extend_from_slice(part);
                         return Some(None);
                     }

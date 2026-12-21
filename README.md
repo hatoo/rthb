@@ -87,6 +87,7 @@ It uses TLS 1.3, negotiates `h3` via ALPN, and verifies the server certificate.
 - rthb supports QUIC Retry, peer-initiated key updates, receive window updates, and timer-based retransmission. Congestion control and loss recovery are simplified. Retransmitted stream data retains its original stream ID and offset.
 - rthb reads the final `:status` and counts a response as complete once all data up to the FIN has arrived. It does not validate the body contents, Content-Length, or other fields.
 - The [QUIC variable-length integer decoder](src/quic/varint.rt) checks the available input once for the selected width and reads the value without a byte loop. Its proofs cover the decoded value and cursor advance for all four widths (1, 2, 4, and 8 bytes). A truncated input leaves the cursor unchanged.
+- When a STREAM frame includes both offset and length, [`initial_length`](src/quic/varint.rt) checks for a one-byte zero offset and a two-byte length together. Its proof covers the decoded length and the three-byte cursor advance. On a miss the cursor stays in place for the general decoder.
 - For a new response stream, rthb can process the initial data and an immediately following empty STREAM frame with FIN in one lookup. The [FIN check](src/quic/varint.rt) proves that the stream ID matches, the one- or two-byte offset equals the data length, and the payload length is zero. It covers all four stream ID widths and leaves the cursor unchanged on a miss. Other frames follow the usual reassembly path.
 - A [verified fast path](src/quic/qpack.rt) reads a HEADERS frame and one complete DATA frame together when both lengths fit in one byte and the header block starts with a zero QPACK prefix and an indexed status of 200, 304, 404, or 503. The proof covers frame boundaries, status mapping, and recognition of this layout. The streaming parser handles other layouts and subsequent frames. The response still counts only after FIN and all preceding bytes arrive.
 - The [static table status lookup](src/quic/qpack.rt) has a function-level proof covering all 14 status entries in [RFC 9204 Appendix A](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A) and rejection of all other indices. The proof does not establish full QUIC or HTTP/3 compliance.
@@ -136,6 +137,10 @@ With `--disable-keep-alive`, rthb sends one request per connection and accepts o
 
 The [frame parser](src/h2/frames.rt) uses the standard Rattle dialect and [loop invariants](proofs/Invariants.antt).
 The proofs cover bounds and integer arithmetic when extracting frames from the receive buffer. They also show that the reported byte count never exceeds the input length.
+
+At the start of a run of complete frames, rthb can count consecutive responses in stream ID order and update connection credit once for the batch.
+The proof for `compact` checks that both frames carry the expected stream ID, that HEADERS starts with the indexed status 200 and that both payloads fit in the input and are at most 255 bytes each.
+The batch ends at the first mismatch or the DATA frame that triggers a connection window update. The parser resumes at the first unconsumed byte.
 
 When a complete HEADERS frame with only `END_HEADERS` is immediately followed by a complete DATA frame with only `END_STREAM` for the same stream, rthb looks up the stream once for both frames.
 The proof for `final_data` checks the decoded stream ID, frame type, flags, 16 KiB limit and available payload length.
@@ -309,6 +314,7 @@ When two eligible blocks differ, the worker keeps the longest matching sequence 
 If an eligible block differs within the retained prefix and no shorter prefix qualifies, the worker clears the entry and skips the next 32 comparisons.
 
 The [verified helpers](src/http/scan.rt) check that the shortened prefix matches byte for byte, ends in CRLF strictly inside both blocks and reaches the nonzero minimum offset supplied by the parser. Keys shorter than 32 bytes use a slice comparison. Longer keys use 32-byte SIMD blocks. If a partial block remains, the last comparison covers the final 32 bytes of the key, overlapping the previous block. The [loop invariant](proofs/Invariants.antt) records that all bytes before the current offset match. The [proof](proofs/Lib.antt) combines that prefix with the final comparison to show that a hit implies byte-for-byte equality over the entire key.
+A partial status line puts the parser in a separate state, so a subsequent read cannot match a cached header in the middle of that line.
 On a cache hit, the suffix length is exactly the number of bytes left in the current read. The parser chooses the field boundary and handles the suffix as more headers or body data.
 
 When a full header matches and the read contains exactly the declared body length, the worker can finish the response without changing or resetting the parser. The verified completion check requires an exact length match and classifies only status codes 200 through 299 as successful. Short reads resume incremental parsing, and excess bytes in the same read are rejected. The worker sends every GET and checks the full body length each time. It stores no body bytes in the cache.
