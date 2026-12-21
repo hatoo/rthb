@@ -83,7 +83,10 @@ pub(crate) struct Connection {
     threshold: usize,
     growth: usize,
     pto_ms: u64,
-    streams: Vec<Response>,
+    // Dense IDs for lookup and removal. Only fragmented responses need
+    // reassembly slots, indexed like streams with trailing None omitted.
+    streams: Vec<u64>,
+    responses: Vec<Option<Response>>,
     hints: Vec<usize>,
     uni: Vec<Uni>,
     next: u64,
@@ -129,7 +132,7 @@ impl Connection {
             spaces: [Space::new(), Space::new(), Space::new()],
             crypto: [Input::new(), Input::new()], crypto_sent: [0; 2], level: 0, confirmed: false, phase: false,
             sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
-            streams: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
+            streams: Vec::new(), responses: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
             max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
             credit: CONNECTION_WINDOW, out: Vec::new(), spare: Vec::new(), datagram: Vec::with_capacity(1200),
             ack_bytes: Vec::new(), draining: false,
@@ -302,9 +305,9 @@ impl Connection {
     fn locate(&self, id: u64) -> Option<usize> {
         if !self.hints.is_empty() {
             let i = self.hints[(id as usize >> 2) & (self.hints.len() - 1)];
-            if i < self.streams.len() && self.streams[i].id == id { return Some(i); }
+            if i < self.streams.len() && self.streams[i] == id { return Some(i); }
         }
-        self.streams.iter().position(|s| s.id == id)
+        self.streams.iter().position(|&s| s == id)
     }
 
     fn remember(&mut self, id: u64, index: usize) {
@@ -313,8 +316,17 @@ impl Connection {
     }
 
     fn remove_stream(&mut self, i: usize) {
+        // Mirror the ID swap. If the last ID has no slot, the moved
+        // stream is fresh and must not inherit the removed stream's state.
+        if i < self.responses.len() {
+            if self.responses.len() == self.streams.len() {
+                self.responses.swap_remove(i);
+            } else {
+                self.responses[i] = None;
+            }
+        }
         self.streams.swap_remove(i);
-        if i < self.streams.len() { self.remember(self.streams[i].id, i); }
+        if i < self.streams.len() { self.remember(self.streams[i], i); }
     }
 
     fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, r: &mut Reader<'_>, counts: &mut Counts) -> Option<()> {
@@ -337,15 +349,28 @@ impl Connection {
         }
         if id % 4 != 0 || id >= self.next { return None; }
         let Some(i) = self.locate(id) else { return Some(()) };
-        let stream = &mut self.streams[i];
-        if offset + data.len() as u64 > stream.credit { return None; }
-        let before = stream.input.offset;
-        // Combine an adjacent empty FIN only on a fresh request stream.
-        // Reordered data and retransmissions still go through reassembly.
-        let fin = fin || (offset == 0 && stream.input.pristine()
-            && varint::finish(r.bytes, &mut r.pos, id, data.len()));
-        let status = stream.read(offset, data, fin)?;
-        self.consumed += stream.input.offset - before;
+        let fresh = i >= self.responses.len() || self.responses[i].is_none();
+        // A complete first frame needs no persistent per-stream state.
+        let fin = fin || (offset == 0 && fresh
+            && if data.len() < 64 {
+                varint::finish(r.bytes, &mut r.pos, id, data.len())
+            } else {
+                varint::finish_wide(r.bytes, &mut r.pos, id, data.len())
+            });
+        let status = if fresh && offset == 0 && fin {
+            if data.len() as u64 > WINDOW { return None; }
+            let code = http3::complete(data)?;
+            self.consumed += data.len() as u64;
+            Some(code)
+        } else {
+            if i >= self.responses.len() { self.responses.resize_with(i + 1, || None); }
+            let stream = self.responses[i].get_or_insert_with(|| Response::new(WINDOW));
+            if offset + data.len() as u64 > stream.credit { return None; }
+            let before = stream.input.offset;
+            let status = stream.read(offset, data, fin)?;
+            self.consumed += stream.input.offset - before;
+            status
+        };
         if self.consumed > self.credit { return None; }
         if self.credit - self.consumed < CONNECTION_WINDOW / 2 {
             self.credit = self.consumed + CONNECTION_WINDOW;
@@ -355,7 +380,9 @@ impl Connection {
         if let Some(code) = status {
             if code < 300 { counts.success += 1; } else { counts.other += 1; }
             self.remove_stream(i);
-        } else if stream.credit - stream.input.offset < WINDOW / 2 {
+        } else {
+            let stream = self.responses[i].as_mut()?;
+            if stream.credit - stream.input.offset >= WINDOW / 2 { return Some(()); }
             stream.credit = stream.input.offset + WINDOW;
             put(&mut self.out, 17);
             put(&mut self.out, id);
@@ -510,7 +537,7 @@ impl Connection {
                         self.hints.resize(limit.next_power_of_two(), 0);
                     }
                     self.remember(self.next, self.streams.len());
-                    self.streams.push(Response::new(self.next, WINDOW));
+                    self.streams.push(self.next);
                     self.next += 4;
                     self.written += size;
                 }

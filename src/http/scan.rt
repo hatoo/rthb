@@ -157,11 +157,14 @@ fn identical(bytes: &[u8], previous: &[u8]) -> bool
 {
     if bytes.is_empty() || bytes.len() != previous.len() { return false; }
     let mut i = 0;
-    while bytes.len() - i >= 32 {
+    while bytes.len() - i > 32 {
         if !block(&bytes[i..], &previous[i..]) { return false; }
         i += 32;
     }
-    scalar(&bytes[i..], &previous[i..])
+    if bytes.len() < 32 { return scalar(bytes, previous); }
+    // Always compare the final block. It may overlap the previous one.
+    let last = bytes.len() - 32;
+    block(&bytes[last..], &previous[last..])
 }
 
 // On a hit the suffix is either more fields or the start of the body.

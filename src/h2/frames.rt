@@ -16,6 +16,18 @@ pub(super) fn consume(remaining: &mut usize, available: usize) -> usize
     used
 }
 
+// Each stream consumes two ID positions. A refill adds exactly one
+// stream per frame and completing the first removes exactly one.
+#[inline]
+#[total]
+pub(super) fn pending(first: u32, next: u32) -> usize
+    ensures count { (n : ℕ) → first + 2 * n ≡ next → result ≡ n }
+    ensures empty { next ≤ first → result ≡ 0 }
+    ensures bound { 2 * result ≤ next }
+{
+    (next.saturating_sub(first) / 2) as usize
+}
+
 // The caller has already decoded the next nine-byte frame header.
 // Only consume a complete, unpadded final DATA frame on this stream.
 #[inline]

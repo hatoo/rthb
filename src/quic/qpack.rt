@@ -69,3 +69,17 @@ pub(super) fn compact(bytes: &[u8]) -> Option<u32>
     if tag < 217 || tag > 220 { return None; }
     indexed((tag - 192) as u16)
 }
+
+// A FIN may close a response only after a final status, with no missing
+// payload and no partially decoded frame header or field block.
+#[inline]
+#[total]
+pub(super) fn final_status(code: u32, skip: u64, remaining: usize) -> Option<u32>
+    ensures valid {
+        (n : ℕ) → result ≡ Some n → n ≡ code × 200 ≤ n × skip ≡ 0 × remaining ≡ 0 }
+    ensures complete {
+        200 ≤ code → skip ≡ 0 → remaining ≡ 0 → result ≡ Some code }
+{
+    if code < 200 || skip != 0 || remaining != 0 { return None; }
+    Some(code)
+}

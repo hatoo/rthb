@@ -5,14 +5,15 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
 from Rattle.core.specs.Numbers.Simd use bitmask, zip_with
 from Rattle.rthb.crate.needs use http-scan-colons-returns-clause-lanes-goal, http-scan-newlines-returns-clause-lanes-goal
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌
 from native.Bits use test_bit, test_bit-bit_and, test_bit_def, zero-test_bit
 from Rattle.rthb.crate.needs use
     epoll-event-closed-returns-clause-error-goal, epoll-event-closed-returns-clause-hangup-goal,
     epoll-event-closed-returns-clause-fin-goal
+from native.Nat use min-eq_left
 from native.Bool use eqb
 from native.List use
-    take-add, take-append-drop, get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
+    take-add, take-length, take-take, get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
 from std.Bool use false
 from std.List use List
 from std.Path use ◌∙◌, ◌≡◌
@@ -28,6 +29,12 @@ delimiter_lane width byte xs i fits valid =
         (omega only (valid, length-take_of_le width xs fits))
         (omega only (valid, length-replicate {A = ℕ} width byte))
     ∙ λ j. eqb (get_or-take width xs i 0 valid j) (get_or-replicate {A = ℕ} byte 0 width valid j)
+
+-- At loop exit the last block starts within the matched prefix.
+prefix_at_last : (xs : List ℕ) (i : ℕ) → length xs - 32 ≤ i →
+    take (length xs - 32) (take i xs) ≡ take (length xs - 32) xs
+prefix_at_last xs i fits =
+    take-take (length xs - 32) i xs ∙ λ j. take (min-eq_left fits j) xs
 
 mod _ ⦃this_target : ThisTarget⦄ where
   pub http-scan-newlines-returns-clause-lanes {𝓁} : http-scan-newlines-returns-clause-lanes-goal {𝓁}
@@ -50,8 +57,11 @@ mod _ ⦃this_target : ThisTarget⦄ where
 
   pub http-scan-identical-returns-clause-exact {𝓁} : http-scan-identical-returns-clause-exact-goal {𝓁}
   http-scan-identical-returns-clause-exact known hit =
-    grind (take-append-drop known.loop-bytes.i known.args.bytes.now,
-           take-append-drop known.loop-bytes.i known.args.previous.now)
+    grind (take-length known.args.bytes.now, take-length known.args.previous.now,
+           prefix_at_last known.args.bytes.now known.loop-bytes.i (omega known),
+           prefix_at_last known.args.previous.now known.loop-bytes.i (omega known),
+           take-add (length known.args.bytes.now - 32) 32 known.args.bytes.now,
+           take-add (length known.args.bytes.now - 32) 32 known.args.previous.now)
 
   pub epoll-event-closed-returns-clause-error {𝓁} : epoll-event-closed-returns-clause-error-goal {𝓁}
   epoll-event-closed-returns-clause-error known set =

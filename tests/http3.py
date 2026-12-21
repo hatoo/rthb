@@ -220,6 +220,9 @@ http {{
             check(port, 128, "-p", "16", path="/data63")
             check(port, 128, "-p", "16", path="/data64")
             check(port, 128, "-p", "16", path="/short-error", result=1)
+            # Refill non-power-of-two batches of fragmented responses so
+            # swap removal must preserve the moved stream's parser state.
+            check(port, 131, "-p", "17", path="/fragmented.bin")
             check(port, 1, path="/body.bin")
             check(port, None, "-p", "8", "-t", "2", connections=4)
             # With 12 connections per worker, each worker can exceed

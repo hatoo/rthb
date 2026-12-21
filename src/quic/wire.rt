@@ -45,10 +45,6 @@ impl Input {
         Input { offset: 0, data: Vec::new(), end: None, gaps: Vec::new() }
     }
 
-    pub fn pristine(&self) -> bool {
-        self.offset == 0 && self.data.is_empty() && self.gaps.is_empty() && self.end.is_none()
-    }
-
     fn append(&mut self, start: u64, bytes: &[u8]) {
         let skip = (self.offset - start) as usize;
         if skip < bytes.len() {

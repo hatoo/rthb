@@ -144,7 +144,7 @@ class Handler(socketserver.StreamRequestHandler):
             return
         if path.startswith(b"/repeat-error/"):
             # An identical non-2xx header must keep its classification. A
-            # change to the last byte of the header must invalidate the hit.
+            # change to a delimiter in the final block must invalidate the hit.
             header = b"HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\n"
             # Exercise an exact SIMD block boundary and both adjacent lengths.
             size = int(path.rsplit(b"/", 1)[1])
@@ -156,7 +156,10 @@ class Handler(socketserver.StreamRequestHandler):
                     while self.rfile.readline() not in (b"\r\n", b""):
                         pass
                 if i == 2:
-                    self.wfile.write(header[:-1] + b"x\n")
+                    # For 67 bytes corrupt the first byte beyond the two full
+                    # blocks. For other lengths corrupt the final byte.
+                    bad = 64 if size == 67 else size - 1
+                    self.wfile.write(header[:bad] + b"x" + header[bad + 1:] + b"\n")
                 else:
                     self.wfile.write(header + bytes([65 + i]))
             return
@@ -398,7 +401,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
         check(path, 3, 1, 1, "2xx=2 other=0 io_errors=1", 1)
     check("/vary/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
-    for size in (63, 64, 65, 511, 512):
+    for size in (63, 64, 65, 67, 146, 511, 512):
         check(f"/repeat-error/{size}", 3, 1, 1, "2xx=0 other=2 io_errors=1")
     for path in ("/same-headers", "/same-excess", "/split-excess"):
         check(path, 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)

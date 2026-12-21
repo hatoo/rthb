@@ -205,6 +205,36 @@ with client(4, (2, 2, 0), "-p", "4") as server:
                      frame(1, 4, 5, b"\x88") + frame(0, 1, 5) +
                      frame(0, 1, 3, b"end"))
 
+# Complete a prefix in order, promote a later stream before its
+# predecessor, then refill with both kinds of stream still active.
+# GOAWAY keeps a partial response and an untouched stream.
+with client(7, (4, 1, 2), "-p", "5") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in (3, 5, 7, 9):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"one") +
+                     frame(1, 4, 5, b"\x8d") + frame(0, 1, 5, b"five") +
+                     frame(1, 4, 3, b"\x88"))
+        for sid in (11, 13):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(1, 4, 7, b"\x88") + frame(0, 1, 7, b"seven") +
+                     frame(7, 0, 0, struct.pack("!II", 9, 0)) +
+                     frame(1, 4, 9, b"\x88") + frame(0, 1, 9, b"nine") +
+                     frame(0, 1, 3, b"three"))
+
+# An already consumed ID cannot be accepted a second time.
+with client(2, (1, 0, 1), "-p", "2") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(settings)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        assert read_frame(reader)[:3] == (1, 5, 3)
+        pair = frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"done")
+        conn.sendall(pair * 2)
+
 # Split both the frame header and the payload. Following frames must start
 # at exactly the right offset, even when they arrive with the last byte.
 with client(2, (2, 0, 0), "-p", "2") as server:

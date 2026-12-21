@@ -57,6 +57,9 @@ struct DataTail {
 
 struct Session {
     tail: Option<DataTail>,
+    // Untouched streams form an odd-ID suffix [first, next). Only
+    // older, possibly interleaved streams need individual records.
+    first: u32,
     streams: Vec<Stream>,
     // Low bits of the stream sequence number predict a dense vector position.
     // Hints can collide, and GOAWAY can invalidate them all.
@@ -89,7 +92,7 @@ impl Session {
         update(&mut out, 0, WINDOW - 65535);
         let mut session = Session {
             tail: None,
-            streams: Vec::new(), hints: Vec::new(), next: 1, peer_limit: u32::MAX,
+            first: 1, streams: Vec::new(), hints: Vec::new(), next: 1, peer_limit: u32::MAX,
             // Two HPACK entries cost 32 bytes each plus the field names
             // (10 + 5) and values. Encoded length bounds the values.
             // Paths are ASCII, so only the static :path / ends in 0x84.
@@ -115,16 +118,24 @@ impl Session {
     }
 
     #[inline]
-    fn start_stream(&mut self) -> u32 {
-        let id = self.next;
-        self.next += 2;
-        frames::remember(&mut self.hints, id, self.streams.len());
-        self.streams.push(Stream { id, code: 0, consumed: 0 });
-        id
+    fn active(&self) -> usize {
+        self.streams.len() + frames::pending(self.first, self.next)
+    }
+
+    // Promote the prefix through id when a stream needs persistent
+    // state. Each request is promoted at most once.
+    fn promote(&mut self, id: u32) {
+        while self.first <= id && self.first < self.next {
+            let sid = self.first;
+            self.first += 2;
+            frames::remember(&mut self.hints, sid, self.streams.len());
+            self.streams.push(Stream { id: sid, code: 0, consumed: 0 });
+        }
     }
 
     fn open_literal(&mut self, request: &[u8]) {
-        let id = self.start_stream();
+        let id = self.next;
+        self.next += 2;
         encode::literal(&mut self.out, id, request, self.reset_table);
         self.reset_table = false;
     }
@@ -187,13 +198,18 @@ impl Session {
     #[inline]
     fn receive_pair(&mut self, id: u32, block: &[u8], size: usize, counts: &mut Counts) -> Option<()> {
         if !self.settings || self.continuation != 0 || id & 1 == 0 || id >= self.next { return None; }
-        let (i, stream) = frames::stream_mut(&mut self.streams, id, &self.hints)?;
-        if stream.code != 0 { return None; }
         let code = hpack::status(block)?;
         if code < 200 { return None; }
         // The stream closes here. Keep its status in a register and
         // return credit only to the connection.
-        self.remove(i);
+        if id == self.first {
+            self.first += 2;
+        } else {
+            self.promote(id);
+            let (i, stream) = frames::stream_mut(&mut self.streams, id, &self.hints)?;
+            if stream.code != 0 { return None; }
+            self.remove(i);
+        }
         Self::account_data(&mut self.consumed, &mut self.out, size);
         Self::record(code, counts);
         Some(())
@@ -224,7 +240,9 @@ impl Session {
                 if id != 0 || body.len() < 8 { return None; }
                 self.draining = true;
                 let last = word(body) & 0x7fff_ffff;
-                let old = self.streams.len();
+                let old = self.active();
+                self.promote(last);
+                self.first = self.next;
                 self.streams.retain(|s| s.id <= last);
                 counts.errors += (old - self.streams.len()) as u64;
                 return Some(());
@@ -243,6 +261,7 @@ impl Session {
             _ => return Some(()),
         }
         if id == 0 || id & 1 == 0 || id >= self.next { return None; }
+        self.promote(id);
         if kind == RST_STREAM {
             if body.len() != 4 { return None; }
             if let Some(i) = frames::locate(&self.streams, id, &self.hints) {
@@ -389,13 +408,12 @@ impl Connection {
         if h2.settings && keep && !h2.draining && h2.continuation == 0 {
             let limit = worker.budget.pool.parallel.min(h2.peer_limit) as usize;
             if limit > 1 && h2.hints.is_empty() {
-                // Bound metadata even if both limits are very large. Stream 1
-                // was opened before SETTINGS and is already at position zero.
+                // Bound metadata even if both limits are very large.
                 let size = limit.min(1024).next_power_of_two();
                 h2.hints.resize(size, 0);
             }
             if h2.indexed {
-                let room = encode::indexed_batch(h2.next, h2.out.len(), h2.streams.len(), limit);
+                let room = encode::indexed_batch(h2.next, h2.out.len(), h2.active(), limit);
                 // Claim local tickets in bulk. Only take() can cross a
                 // shared batch boundary or mark a fixed run exhausted.
                 let budget = &mut worker.budget;
@@ -412,19 +430,22 @@ impl Connection {
                     }
                 }
                 let mut frame = encode::indexed(0, 0, 0, 0, h2.root, h2.tls);
+                let mut id = h2.next;
                 for _ in 0..count {
-                    let [a, b, c, d] = h2.start_stream().to_be_bytes();
+                    let [a, b, c, d] = id.to_be_bytes();
+                    id += 2;
                     encode::set_id(&mut frame, a, b, c, d);
                     h2.out.extend_from_slice(&frame);
                 }
+                h2.next = id;
             } else {
-                while h2.streams.len() < limit && h2.next <= 0x7fff_ffff
+                while h2.active() < limit && h2.next <= 0x7fff_ffff
                     && h2.out.len() < 65536 && worker.budget.take() {
                     h2.open_literal(worker.request);
                 }
             }
         }
-        if h2.streams.is_empty() || h2.out.len() > 1024 * 1024 {
+        if h2.active() == 0 || h2.out.len() > 1024 * 1024 {
             return None;
         }
         if h2.sent < h2.out.len() {
@@ -466,17 +487,17 @@ impl Client for Connection {
         if self.ready(worker, slot, readable, keep).is_some() {
             return true;
         }
-        worker.counts.errors += self.session.streams.len() as u64;
+        worker.counts.errors += self.session.active() as u64;
         false
     }
 
     fn extra_streams(&self) -> usize {
-        self.session.streams.len().saturating_sub(1)
+        self.session.active().saturating_sub(1)
     }
 
     fn timeout(&mut self, now: Instant) -> u32 {
         if now.duration_since(self.progress).as_secs() >= 5 {
-            self.session.streams.len() as u32
+            self.session.active() as u32
         } else {
             0
         }

@@ -58,7 +58,6 @@ fn status(block: &[u8]) -> Option<u32> {
 }
 
 pub(super) struct Response {
-    pub id: u64,
     pub input: Input,
     pub credit: u64,
     frames: Frames,
@@ -70,10 +69,15 @@ struct Frames {
     trailers: bool,
 }
 
+pub(super) fn complete(data: &[u8]) -> Option<u32> {
+    let mut frames = Frames::new();
+    let used = frames.parse(data)?;
+    frames.finish(data.len() - used)
+}
+
 impl Response {
-    pub fn new(id: u64, credit: u64) -> Self {
-        Response { id, input: Input::new(), credit,
-                   frames: Frames { skip: 0, code: 0, trailers: false } }
+    pub fn new(credit: u64) -> Self {
+        Response { input: Input::new(), credit, frames: Frames::new() }
     }
 
     pub fn read(&mut self, offset: u64, data: &[u8], fin: bool) -> Option<Option<u32>> {
@@ -86,12 +90,17 @@ impl Response {
             self.input.discard(used);
         }
         if !self.input.finished() { return Some(None); }
-        if self.frames.skip != 0 || !self.input.data.is_empty() || self.frames.code == 0 { return None; }
-        Some(Some(self.frames.code))
+        Some(Some(self.frames.finish(self.input.data.len())?))
     }
 }
 
 impl Frames {
+    fn new() -> Self { Frames { skip: 0, code: 0, trailers: false } }
+
+    fn finish(&self, remaining: usize) -> Option<u32> {
+        qpack::final_status(self.code, self.skip, remaining)
+    }
+
     fn parse(&mut self, bytes: &[u8]) -> Option<usize> {
         // A FIN can arrive separately. Parsing only records the status;
         // Response::read waits for the final offset before counting it.
