@@ -106,6 +106,20 @@ pub(super) fn fixed_left(remaining: usize, available: usize) -> Option<usize>
     remaining.checked_sub(available)
 }
 
+// Unlike the suffix of a header read, a zero-length body read means EOF.
+#[inline]
+#[total]
+pub(super) fn drain_left(remaining: usize, received: usize) -> Option<usize>
+    ensures progress { (n : ℕ) → result ≡ Some n → n < remaining × n + received ≡ remaining }
+    ensures valid { 0 < received → received ≤ remaining → result ≡ Some (remaining - received) }
+    ensures eof { received ≡ 0 → result ≡ None }
+    ensures excess { remaining < received → result ≡ None }
+    ensures done { result ≡ Some 0 → 0 < received × received ≡ remaining }
+{
+    if received == 0 { return None; }
+    fixed_left(remaining, received)
+}
+
 // The direct and case-insensitive header paths share the same duplicate check.
 #[inline]
 #[total]

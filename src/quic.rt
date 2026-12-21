@@ -96,6 +96,7 @@ pub(crate) struct Connection {
     consumed: u64,
     credit: u64,
     out: Vec<u8>,
+    spare: Vec<Vec<u8>>,
     datagram: Vec<u8>,
     ack_bytes: Vec<u8>,
     draining: bool,
@@ -130,7 +131,7 @@ impl Connection {
             sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
             streams: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
             max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
-            credit: CONNECTION_WINDOW, out: Vec::new(), datagram: Vec::with_capacity(1200),
+            credit: CONNECTION_WINDOW, out: Vec::new(), spare: Vec::new(), datagram: Vec::with_capacity(1200),
             ack_bytes: Vec::new(), draining: false,
             progress: Instant::now(),
         };
@@ -245,11 +246,25 @@ impl Connection {
             let low = high.checked_sub(r.int()?)?;
             let old = self.sent.len();
             // Recover a frame buffer only once its packet is acknowledged.
-            if old == 1 && ack::covers(self.sent[0].level, self.sent[0].number, level, low, high) && self.out.is_empty() {
+            if old == 1 && self.out.capacity() == 0 && ack::covers(self.sent[0].level, self.sent[0].number, level, low, high) {
                 self.out = self.sent.pop()?.frames;
                 self.out.clear();
             } else {
-                self.sent.retain(|p| !ack::covers(p.level, p.number, level, low, high));
+                // Multiplexed requests can span several packets per ACK.
+                // Keep their allocations without touching queued flow control.
+                let out = &mut self.out;
+                let spare = &mut self.spare;
+                self.sent.retain_mut(|p| {
+                    if !ack::covers(p.level, p.number, level, low, high) { return true; }
+                    if out.capacity() == 0 {
+                        *out = std::mem::take(&mut p.frames);
+                        out.clear();
+                    } else if ack::cache(level, spare.len()) {
+                        p.frames.clear();
+                        spare.push(std::mem::take(&mut p.frames));
+                    }
+                    false
+                });
             }
             let acked = old - self.sent.len();
             if acked > 0 {
@@ -517,7 +532,7 @@ impl Connection {
                 self.partial = if fin { 0 } else { end };
             }
             if self.out.is_empty() { break; }
-            let frames = std::mem::take(&mut self.out);
+            let frames = std::mem::replace(&mut self.out, self.spare.pop().unwrap_or_default());
             // Once every stream slot is occupied and the last request fits,
             // this socket needs no further packet before the batch flush.
             let defer = worker.defer && crate::schedule::quic_defer(

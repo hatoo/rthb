@@ -104,6 +104,7 @@ impl Session {
         session
     }
 
+    #[inline]
     fn remove(&mut self, index: usize) -> Stream {
         let removed = self.streams.swap_remove(index);
         if index < self.streams.len() {
@@ -169,7 +170,12 @@ impl Session {
     #[inline]
     fn finish(&mut self, i: usize, counts: &mut Counts) {
         let stream = self.remove(i);
-        if stream.code < 300 {
+        Self::record(stream.code, counts);
+    }
+
+    #[inline]
+    fn record(code: u32, counts: &mut Counts) {
+        if code < 300 {
             counts.success += 1;
         } else {
             counts.other += 1;
@@ -185,10 +191,11 @@ impl Session {
         if stream.code != 0 { return None; }
         let code = hpack::status(block)?;
         if code < 200 { return None; }
-        stream.code = code;
-        // The stream closes here, so only the connection needs credit.
+        // The stream closes here. Keep its status in a register and
+        // return credit only to the connection.
+        self.remove(i);
         Self::account_data(&mut self.consumed, &mut self.out, size);
-        self.finish(i, counts);
+        Self::record(code, counts);
         Some(())
     }
 
@@ -388,10 +395,24 @@ impl Connection {
                 h2.hints.resize(size, 0);
             }
             if h2.indexed {
-                let count = encode::indexed_batch(h2.next, h2.out.len(), h2.streams.len(), limit);
+                let room = encode::indexed_batch(h2.next, h2.out.len(), h2.streams.len(), limit);
+                // Claim local tickets in bulk. Only take() can cross a
+                // shared batch boundary or mark a fixed run exhausted.
+                let budget = &mut worker.budget;
+                let mut count = 0;
+                if !budget.exhausted {
+                    count = frames::consume(&mut budget.left, room);
+                    if budget.pool.total.is_none() {
+                        count = room;
+                    } else {
+                        while count < room && budget.take() {
+                            count += 1;
+                            count += frames::consume(&mut budget.left, room - count);
+                        }
+                    }
+                }
                 let mut frame = encode::indexed(0, 0, 0, 0, h2.root, h2.tls);
                 for _ in 0..count {
-                    if !worker.budget.take() { break; }
                     let [a, b, c, d] = h2.start_stream().to_be_bytes();
                     encode::set_id(&mut frame, a, b, c, d);
                     h2.out.extend_from_slice(&frame);

@@ -31,4 +31,4 @@ pub fn request(authority: &str, path: &str, tls: bool) -> Vec<u8> {
 }
 
 mod decode;
-pub use decode::status;
+pub use decode::response_status as status;

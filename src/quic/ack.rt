@@ -10,3 +10,15 @@ pub(super) fn covers(space: usize, number: u64, level: usize, low: u64, high: u6
 {
     space == level && number >= low && number <= high
 }
+
+// Bound additional allocations retained per connection. Only packets
+// acknowledged in the application number space feed the spare pool.
+#[inline]
+#[total]
+pub(super) fn cache(level: usize, count: usize) -> bool
+    ensures application { result ≡ true → level ≡ 2 }
+    ensures bounded { result ≡ true → count + 1 ≤ 8 }
+    ensures available { level ≡ 2 → count < 8 → result ≡ true }
+{
+    level == 2 && count < 8
+}

@@ -144,6 +144,7 @@ Other frame sequences use the general parser.
 For a fragmented, unpadded DATA frame, rthb tracks the remaining byte count without copying the body.
 It handles flow control and `END_STREAM` when the last byte arrives.
 The proof for `consume` shows that it reads at most the available input and the remaining frame length, and that the consumed bytes plus the new remainder equal the original remainder.
+For indexed requests, the worker also uses `consume` to reserve up to one batch of stream slots from its local request budget. Fixed-count runs refill that budget from the shared counter when needed.
 
 When multiplexing streams, each connection maintains a table of up to 1,024 entries that maps a stream ID to a candidate array position.
 A matching ID gives a constant-time lookup. Collisions or shifted positions after `GOAWAY` trigger a linear search.
@@ -222,6 +223,7 @@ The estimate assumes four-byte stream IDs and a full batch. Actual packet counts
 In compact mode each request uses a single STREAM frame with a one-byte length. If the frame would cross the packing limit, it starts in the next packet.
 The [packing calculation](src/quic/packing.rt) reserves up to 10 bytes for the frame header and 16 bytes for an ACK within the 1,120-byte frame budget. Larger requests can span multiple packets.
 The [ACK range predicate](src/quic/ack.rt) is proved to match exactly the packet numbers in the inclusive range within the specified packet number space.
+Each connection can reuse up to eight spare send buffers from acknowledged application packets. The `cache` predicate checks the packet number space and the eight-buffer limit.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
 Once all active requests on a socket have completed, the worker immediately tries to open new streams. Level-triggered epoll reports any datagrams still queued on that socket.
 When epoll returns at least 8 events at once, the worker can send the last datagram for each ready socket after processing the entire event batch.
@@ -303,6 +305,7 @@ The [verified helpers](src/http/scan.rt) check that the shortened prefix matches
 On a cache hit, the suffix length is exactly the number of bytes left in the current read. The parser chooses the field boundary and handles the suffix as more headers or body data.
 
 When a full header matches and the read contains exactly the declared body length, the worker can finish the response without changing or resetting the parser. The verified completion check requires an exact length match and classifies only status codes 200 through 299 as successful. Short reads resume incremental parsing, and excess bytes in the same read are rejected. The worker sends every GET and checks the full body length each time. It stores no body bytes in the cache.
+Subsequent reads of a fixed-length body skip header parsing. The proof for `drain_left` shows that every accepted read reduces the remaining length by exactly the bytes received and rejects premature EOF and excess bytes.
 
 ### HTTP/1.1 connection reuse
 

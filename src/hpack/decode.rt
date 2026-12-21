@@ -74,8 +74,19 @@ fn status_name(name: &[u8]) -> bool
     name == b"\xb8\x84\x8d\x36\xa3"
 }
 
+// Keep the indexed status lookup in the caller. Table size updates
+// and literal fields still use the full decoder.
+#[inline]
 #[total]
-pub fn status(block: &[u8]) -> Option<u32>
+pub fn response_status(block: &[u8]) -> Option<u32>
+    ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
+{
+    if block.len() != 0 && block[0] >= 128 { return indexed(block[0]); }
+    status(block)
+}
+
+#[total]
+fn status(block: &[u8]) -> Option<u32>
     ensures range { (n : ℕ) → result ≡ Some n → 100 ≤ n × n ≤ 599 × n ≢ 101 }
 {
     let mut pos = 0usize;

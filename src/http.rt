@@ -288,6 +288,15 @@ impl Response {
     // None means malformed or truncated. Some(None) means more bytes are needed.
     #[inline]
     pub fn read(&mut self, bytes: &[u8], cache: &mut HeaderCache) -> Option<Option<Completion>> {
+        // Body-only reads can skip both header matching and line parsing.
+        if matches!(self.phase, Phase::Fixed) {
+            self.remaining = scan::drain_left(self.remaining, bytes.len())?;
+            if self.remaining != 0 { return Some(None); }
+            let reusable = self.reusable();
+            let success = self.code >= 200 && self.code < 300;
+            if reusable { self.reset(); } else { self.phase = Phase::Done; }
+            return Some(Some(Completion { success, reusable }));
+        }
         // Only consider a prefix at the start of a new response. A body
         // fragment can contain an entire valid response as ordinary data.
         let fresh = matches!(self.phase, Phase::Status) && self.line.is_empty();

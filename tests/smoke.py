@@ -160,7 +160,7 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     self.wfile.write(header + bytes([65 + i]))
             return
-        if path in (b"/same-headers", b"/same-excess"):
+        if path in (b"/same-headers", b"/same-excess", b"/split-excess"):
             with lock:
                 server.connections += 1
             header = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
@@ -179,6 +179,11 @@ class Handler(socketserver.StreamRequestHandler):
                     self.wfile.write(header[:-1])
                     time.sleep(0.01)
                     self.wfile.write(header[-1:] + b"tri")
+                elif i == 4 and path == b"/split-excess":
+                    # The continuation alone exceeds the one remaining byte.
+                    self.wfile.write(header + b"ab")
+                    assert not select.select([self.connection], [], [], 0.03)[0]
+                    self.wfile.write(b"cd")
                 elif i == 4:
                     # After a full hit, reject both early EOF and an extra byte.
                     self.wfile.write(header + (b"abcd" if path == b"/same-excess" else b"ab"))
@@ -395,7 +400,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
     for size in (63, 64, 65, 511, 512):
         check(f"/repeat-error/{size}", 3, 1, 1, "2xx=0 other=2 io_errors=1")
-    for path in ("/same-headers", "/same-excess"):
+    for path in ("/same-headers", "/same-excess", "/split-excess"):
         check(path, 5, 1, 1, "2xx=4 other=0 io_errors=1", 1)
     check("/repeat", 6, 1, 1, "2xx=4 other=2 io_errors=0", 1)
     check("/fixed-fin", 8, 1, 0, "2xx=8 other=0 io_errors=0", 8)
