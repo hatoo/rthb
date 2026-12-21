@@ -217,7 +217,9 @@ http {{
             check(port, 4, path="/missing", result=1)
             # Exercise both sides of the one-byte DATA length limit
             # and a short indexed non-2xx response under multiplexing.
-            check(port, 128, "-p", "16", path="/data63")
+            # A 63-byte body plus HEADERS requires a two-byte FIN offset.
+            # Stay on one connection until IDs grow to four bytes.
+            check(port, 4353, "-p", "100", path="/data63")
             check(port, 128, "-p", "16", path="/data64")
             check(port, 128, "-p", "16", path="/short-error", result=1)
             # Refill non-power-of-two batches of fragmented responses so

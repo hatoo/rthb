@@ -209,9 +209,37 @@ pub(super) fn finish_wide(bytes: &[u8], pos: &mut usize, id: u64, end: usize) ->
         get_elem? bytes.now (pos.old + 7) ≡ Some g →
         get_elem? bytes.now (pos.old + 8) ≡ Some h →
         id ≡ bit_and (of_big_endian [ a, b, c, d, e, f, g, h ]) 4611686018427387903 }
+    ensures accept_four {
+        (a b c d e f : ℕ) → 128 ≤ a → a < 192 → 64 ≤ e → e < 128 →
+        end < 16384 → pos.old + 8 ≤ length bytes.now →
+        get_elem? bytes.now pos.old ≡ Some 15 →
+        get_elem? bytes.now (pos.old + 1) ≡ Some a →
+        get_elem? bytes.now (pos.old + 2) ≡ Some b →
+        get_elem? bytes.now (pos.old + 3) ≡ Some c →
+        get_elem? bytes.now (pos.old + 4) ≡ Some d →
+        get_elem? bytes.now (pos.old + 5) ≡ Some e →
+        get_elem? bytes.now (pos.old + 6) ≡ Some f →
+        get_elem? bytes.now (pos.old + 7) ≡ Some 0 →
+        id ≡ bit_and (of_big_endian [ a, b, c, d ]) 1073741823 →
+        end ≡ (e - 64) * 256 + f → result ≡ true }
 {
     let i = *pos;
     if end >= 16384 || i >= bytes.len() || bytes[i] != 15 { return false; }
+    // After 4096 requests the usual four-byte ID and two-byte
+    // offset make the entire empty STREAM frame exactly eight bytes.
+    if bytes.len() - i >= 8 {
+        let first = bytes[i + 1];
+        if first >= 128 && first < 192 {
+            let word = u32::from_be_bytes([first, bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
+            let offset = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            if (word & 0x3fff_ffff) as u64 != id || bytes[i + 7] != 0
+                || offset as usize != end + 16384 {
+                return false;
+            }
+            *pos = i + 8;
+            return true;
+        }
+    }
     let mut next = i + 1;
     if decode(bytes, &mut next) != Some(id) { return false; }
     if bytes.len() - next < 3 || bytes[next + 2] != 0 { return false; }

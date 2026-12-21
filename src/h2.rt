@@ -372,6 +372,13 @@ impl Session {
                 bytes = &bytes[used..];
                 credit += data;
                 id += 2;
+                let h = (used - 18 - data) as u8;
+                while id < self.next && credit < remaining &&
+                    frames::repeated(bytes, id, h, data as u8) {
+                    bytes = &bytes[used..];
+                    credit += data;
+                    id += 2;
+                }
             }
             counts.success += frames::pending(self.first, id) as u64;
             self.first = id;

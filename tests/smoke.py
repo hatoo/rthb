@@ -128,6 +128,9 @@ class Handler(socketserver.StreamRequestHandler):
             elif path == b"/vary/changed":
                 # A previously stable field has become malformed.
                 self.wfile.write(prefix.replace(b"X-Stable:", b"X-Stable ") + b"X-Id: c\r\n\r\nOK")
+            elif path == b"/vary/same-size":
+                # A shortened key must forget the original wire length.
+                self.wfile.write(prefix + b"X-Id  c\r\n\r\nOK")
             elif path == b"/vary/close":
                 self.wfile.write(prefix + b"Connection: close\r\n\r\nOK")
                 # Keep the socket open so only the changed field prompts reconnect.
@@ -401,7 +404,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/alternate", 20, 1, 0, "2xx=20 other=0 io_errors=0", 1)
     check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
-    for path in ("/vary/length", "/vary/transfer", "/vary/changed"):
+    for path in ("/vary/length", "/vary/transfer", "/vary/changed", "/vary/same-size"):
         check(path, 3, 1, 1, "2xx=2 other=0 io_errors=1", 1)
     check("/vary/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)

@@ -237,6 +237,23 @@ with client(6, (5, 1, 0), "-p", "6") as server:
                      frame(1, 4, 9, b"\x8d") + frame(0, 1, 9, b"missing") +
                      frame(1, 4, 11, b"\x88") + frame(0, 1, 11, b"done"))
 
+# Equal lengths alone cannot identify successes. Check every status and
+# ID, then adjust to a different split with the same total wire length.
+with client(7, (6, 1, 0), "-p", "7") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in range(3, 14, 2):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"abc") +
+                     frame(1, 4, 3, b"\x88") + frame(0, 1, 3, b"def") +
+                     frame(1, 4, 5, b"\x88\x8f") + frame(0, 1, 5, b"gh") +
+                     frame(1, 4, 7, b"\x88\x8f") + frame(0, 1, 7, b"ij") +
+                     frame(1, 4, 9, b"\x8d\x8f") + frame(0, 1, 9, b"kl") +
+                     frame(1, 4, 13, b"\x88\x8f") + frame(0, 1, 13, b"mn") +
+                     frame(1, 4, 11, b"\x88\x8f") + frame(0, 1, 11, b"op"))
+
 # The first pair is valid. The second DATA frame repeats the old ID,
 # so the second stream is still outstanding when the connection fails.
 with client(2, (1, 0, 1), "-p", "2") as server:
@@ -246,7 +263,7 @@ with client(2, (1, 0, 1), "-p", "2") as server:
         assert read_frame(reader) == (4, 1, 0, b"")
         assert read_frame(reader)[:3] == (1, 5, 3)
         conn.sendall(frame(1, 4, 1, b"\x88") + frame(0, 1, 1, b"done") +
-                     frame(1, 4, 3, b"\x88") + frame(0, 1, 1, b"wrong"))
+                     frame(1, 4, 3, b"\x88") + frame(0, 1, 1, b"oops"))
 
 # Complete a prefix in order, promote a later stream before its
 # predecessor, then refill with both kinds of stream still active.

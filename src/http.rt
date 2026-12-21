@@ -20,18 +20,20 @@ enum Phase {
 #[derive(Default)]
 pub struct HeaderCache {
     prefix: Vec<u8>,
-    code: u32,
+    // Zero marks a partial key. A matched prefix is always nonempty.
+    wire_len: usize,
     length: usize,
+    code: u32,
     skip: u8,
-    partial: bool,
 }
 
 impl HeaderCache {
     fn remember(&mut self, prefix: &[u8], code: u32, length: usize, through_length: usize) {
         if prefix.len() > 512 { return; }
         if self.prefix.is_empty() {
+            let Some(size) = scan::wire_len(prefix.len(), length) else { return; };
             self.prefix.extend_from_slice(prefix);
-            self.partial = false;
+            self.wire_len = size;
         } else {
             // On a miss, retain only whole fields shared by both responses.
             // Check the proposed cut independently before changing the key.
@@ -46,7 +48,7 @@ impl HeaderCache {
                 return;
             }
             self.prefix.truncate(end);
-            self.partial = true;
+            self.wire_len = 0;
         }
         self.code = code;
         self.length = length;
@@ -304,17 +306,16 @@ impl Response {
         let mut candidate = matches!(self.phase, Phase::Status);
         if candidate {
             if let Some(available) = scan::suffix_len(bytes, &cache.prefix) {
-                if !cache.partial {
-                    if let Some(success) = scan::complete(available, cache.length, cache.code) {
-                        // The parser is already ready for the next status line.
-                        return Some(Some(Completion { success, reusable: true }));
-                    }
+                // One size comparison checks both key completeness and
+                // framing. Only the slow path needs the suffix length.
+                if let Some(success) = scan::complete(bytes.len(), cache.wire_len, cache.code) {
+                    return Some(Some(Completion { success, reusable: true }));
                 }
                 self.http11 = true;
                 self.code = cache.code;
                 self.has_length = true;
                 self.remaining = cache.length;
-                if !cache.partial {
+                if cache.wire_len != 0 {
                     self.phase = Phase::Fixed;
                     self.remaining = scan::fixed_left(cache.length, available)?;
                     return Some(None);

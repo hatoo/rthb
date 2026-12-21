@@ -195,8 +195,21 @@ pub(super) fn shared_prefix(previous: &[u8], current: &[u8], minimum: usize, end
         && identical(&previous[..end], &current[..end])
 }
 
-// The caller checks the header bytes. Only an exact body size can finish
-// this response without updating the incremental parser.
+// Store the exact response size once. If the size cannot be represented
+// the ordinary incremental parser can still process the response.
+#[inline]
+#[total]
+pub(super) fn wire_len(header: usize, body: usize) -> Option<usize>
+    ensures exact { (n : ℕ) → result ≡ Some n → 0 < header × n ≡ header + body }
+    ensures framing { (n available : ℕ) → result ≡ Some n → header + available ≡ n → available ≡ body }
+    ensures fits { 0 < header → header + body < 18446744073709551616 → result ≡ Some (header + body) }
+    ensures overflow { 18446744073709551616 ≤ header + body → result ≡ None }
+{
+    if header == 0 { return None; }
+    header.checked_add(body)
+}
+
+// The caller has matched a nonempty header prefix.
 #[inline]
 #[total]
 pub(super) fn complete(available: usize, expected: usize, code: u32) -> Option<bool>
@@ -204,6 +217,7 @@ pub(super) fn complete(available: usize, expected: usize, code: u32) -> Option<b
     ensures success { result ≡ Some true → 200 ≤ code × code < 300 }
     ensures other { result ≡ Some false → code < 200 ⊎ 300 ≤ code }
     ensures miss { result ≡ None → available ≢ expected }
+    ensures partial { 0 < available → expected ≡ 0 → result ≡ None }
 {
     if available != expected { return None; }
     Some(code >= 200 && code < 300)
