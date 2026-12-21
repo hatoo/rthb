@@ -1,3 +1,4 @@
+from Rattle.rthb.crate.needs use http-scan-identical-returns-then-len-gt32-clause-exact-goal
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.rthb.crate.needs use http-scan-scalar-returns-clause-exact-goal, http-scan-identical-loop-bytes-preserved-goal, http-scan-identical-returns-clause-exact-goal
 from RattleGenerated.Prelude use ThisTarget
@@ -5,7 +6,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
 from Rattle.core.specs.Numbers.Simd use bitmask, zip_with
 from Rattle.rthb.crate.needs use http-scan-colons-returns-clause-lanes-goal, http-scan-newlines-returns-clause-lanes-goal
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌, ◌+◌
 from native.Bits use test_bit, test_bit-bit_and, test_bit_def, zero-test_bit
 from Rattle.rthb.crate.needs use
     epoll-event-closed-returns-clause-error-goal, epoll-event-closed-returns-clause-hangup-goal,
@@ -53,13 +54,25 @@ mod _ ⦃this_target : ThisTarget⦄ where
   pub http-scan-identical-loop-bytes-preserved {𝓁} : http-scan-identical-loop-bytes-preserved-goal {𝓁}
   http-scan-identical-loop-bytes-preserved known =
     grind (take-add known.loop-bytes.i 32 known.args.bytes.now,
-           take-add known.loop-bytes.i 32 known.args.previous.now)
+           take-add known.loop-bytes.i 32 known.args.previous.now,
+           take-add (known.loop-bytes.i + 32) 32 known.args.bytes.now,
+           take-add (known.loop-bytes.i + 32) 32 known.args.previous.now)
 
   pub http-scan-identical-returns-clause-exact {𝓁} : http-scan-identical-returns-clause-exact-goal {𝓁}
   http-scan-identical-returns-clause-exact known hit =
     grind (take-length known.args.bytes.now, take-length known.args.previous.now,
            prefix_at_last known.args.bytes.now known.loop-bytes.i (omega known),
            prefix_at_last known.args.previous.now known.loop-bytes.i (omega known),
+           take-add (length known.args.bytes.now - 32) 32 known.args.bytes.now,
+           take-add (length known.args.bytes.now - 32) 32 known.args.previous.now)
+
+  pub http-scan-identical-returns-then-len-gt32-clause-exact {𝓁} : http-scan-identical-returns-then-len-gt32-clause-exact-goal {𝓁}
+  http-scan-identical-returns-then-len-gt32-clause-exact known hit =
+    grind (take-add known.loop-bytes.i 32 known.args.bytes.now,
+           take-add known.loop-bytes.i 32 known.args.previous.now,
+           take-length known.args.bytes.now, take-length known.args.previous.now,
+           prefix_at_last known.args.bytes.now (known.loop-bytes.i + 32) (omega known),
+           prefix_at_last known.args.previous.now (known.loop-bytes.i + 32) (omega known),
            take-add (length known.args.bytes.now - 32) 32 known.args.bytes.now,
            take-add (length known.args.bytes.now - 32) 32 known.args.previous.now)
 
