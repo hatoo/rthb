@@ -336,6 +336,8 @@ impl Response {
         Some(Some(Completion { success, reusable }))
     }
 
+    // Keep the full line parser out of the repeated-response read loop.
+    #[inline(never)]
     fn parse(&mut self, bytes: &[u8], cache: &mut HeaderCache, mut pos: usize, candidate: bool) -> Option<Option<bool>> {
         let mut through_length = 0;
         if bytes.is_empty() {
@@ -371,7 +373,11 @@ impl Response {
                         pos = end + 1;
                         if len == 0 {
                             self.end_headers()?;
-                            if let Phase::Fixed = self.phase {
+                            // An explicit zero length also gives an exact wire
+                            // size. A 304 can advertise a nonzero representation
+                            // length even though its response ends here.
+                            if matches!(self.phase, Phase::Fixed) ||
+                               (matches!(self.phase, Phase::Done) && self.has_length && self.remaining == 0) {
                                 if candidate && self.http11 && !self.close {
                                     cache.remember(&bytes[..pos], self.code, self.remaining, through_length);
                                 }

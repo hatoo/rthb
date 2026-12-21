@@ -145,6 +145,23 @@ class Handler(socketserver.StreamRequestHandler):
             elif path == b"/vary/status":
                 self.wfile.write(prefix.replace(b"200", b"400") + b"\r\nOK")
             return
+        if path.startswith(b"/empty/"):
+            with lock:
+                server.connections += 1
+            empty = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            # Establish the entry, then repeat it before changing the response.
+            for i in range(2):
+                self.wfile.write(empty)
+                assert self.rfile.readline().startswith(b"GET " + path + b" ")
+                while self.rfile.readline() not in (b"\r\n", b""):
+                    pass
+            if path == b"/empty/excess":
+                self.wfile.write(empty + b"x")
+            elif path == b"/empty/resized":
+                self.wfile.write(empty.replace(b"Length: 0", b"Length: 2") + b"OK")
+            elif path == b"/empty/status":
+                self.wfile.write(empty.replace(b"200", b"400"))
+            return
         if path.startswith(b"/repeat-error/"):
             # An identical non-2xx header must keep its classification. A
             # change to a delimiter in any block must invalidate the hit.
@@ -402,6 +419,9 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/large", 2, 1, 0, "2xx=2 other=0 io_errors=0")
     check("/alternate", 20, 1, 0, "2xx=20 other=0 io_errors=0", 1)
+    check("/empty/excess", 3, 1, 1, "2xx=2 other=0 io_errors=1", 1)
+    check("/empty/resized", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
+    check("/empty/status", 3, 1, 1, "2xx=2 other=1 io_errors=0", 1)
     check("/vary/split", 3, 1, 0, "2xx=3 other=0 io_errors=0", 1)
     check("/vary/close", 4, 1, 0, "2xx=4 other=0 io_errors=0", 2)
     for path in ("/vary/length", "/vary/transfer", "/vary/changed", "/vary/same-size"):

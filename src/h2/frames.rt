@@ -158,15 +158,15 @@ pub(super) fn repeated(bytes: &[u8], id: u32, h: u8, d: u8) -> bool
 {
     let p = 9 + h as usize;
     if h == 0 || p + 9 + d as usize > bytes.len() { return false; }
-    // Match the two fixed prefixes as native words on x86-64. Decode the
-    // first ID numerically, then compare the second in wire byte order.
+    // Convert the expected stream ID once. All four words can then be
+    // compared directly in wire byte order on x86-64.
+    let wire = u32::from_le_bytes(id.to_be_bytes());
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == u32::from_le_bytes([0, 0, h, HEADERS]) &&
     bytes[4] == END_HEADERS && bytes[9] == 0x88 &&
-    u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) == id &&
+    u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) == wire &&
     u32::from_le_bytes([bytes[p], bytes[p+1], bytes[p+2], bytes[p+3]]) == u32::from_le_bytes([0, 0, d, DATA]) &&
     bytes[p+4] == END_STREAM &&
-    u32::from_le_bytes([bytes[p+5], bytes[p+6], bytes[p+7], bytes[p+8]]) ==
-        u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]])
+    u32::from_le_bytes([bytes[p+5], bytes[p+6], bytes[p+7], bytes[p+8]]) == wire
 }
 
 // Client stream IDs are odd. Discard the constant low bit before masking.

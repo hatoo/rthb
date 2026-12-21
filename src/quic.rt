@@ -83,8 +83,10 @@ pub(crate) struct Connection {
     threshold: usize,
     growth: usize,
     pto_ms: u64,
-    // Dense IDs for lookup and removal. Only fragmented responses need
+    // Unseen requests occupy the consecutive range [first, next), stride 4.
+    // Earlier active IDs are dense. Only fragmented responses need
     // reassembly slots, indexed like streams with trailing None omitted.
+    first: u64,
     streams: Vec<u64>,
     responses: Vec<Option<Response>>,
     hints: Vec<usize>,
@@ -132,7 +134,7 @@ impl Connection {
             spaces: [Space::new(), Space::new(), Space::new()],
             crypto: [Input::new(), Input::new()], crypto_sent: [0; 2], level: 0, confirmed: false, phase: false,
             sent: Vec::new(), cwnd: 10, threshold: 1024, growth: 0, pto_ms: 1000,
-            streams: Vec::new(), responses: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
+            first: 0, streams: Vec::new(), responses: Vec::new(), hints: Vec::new(), uni: Vec::new(), next: 0, max_streams: 0,
             max_stream_data: 0, max_data: 0, written: 0, partial: 0, reserved: true, consumed: 0,
             credit: CONNECTION_WINDOW, out: Vec::new(), spare: Vec::new(), datagram: Vec::with_capacity(1200),
             ack_bytes: Vec::new(), draining: false,
@@ -300,6 +302,21 @@ impl Connection {
         Some(())
     }
 
+    #[inline]
+    fn active(&self) -> usize {
+        self.streams.len() + packing::pending(self.first, self.next)
+    }
+
+    // Move skipped IDs into the lookup table for out-of-order replies.
+    // A fragmented stream also needs a stable entry for its parser state.
+    fn promote(&mut self, end: u64) {
+        while self.first < end {
+            self.remember(self.first, self.streams.len());
+            self.streams.push(self.first);
+            self.first += 4;
+        }
+    }
+
     // Client bidirectional stream IDs advance by four. A late response
     // can collide with a newer stream, so always verify the full ID.
     fn locate(&self, id: u64) -> Option<usize> {
@@ -348,7 +365,13 @@ impl Connection {
             return Some(());
         }
         if id % 4 != 0 || id >= self.next { return None; }
-        let Some(i) = self.locate(id) else { return Some(()) };
+        if id > self.first { self.promote(id); }
+        // For the first pending ID the next free slot is a sentinel.
+        // Append that ID only if the response needs reassembly.
+        let i = if id == self.first { self.streams.len() } else {
+            let Some(i) = self.locate(id) else { return Some(()) };
+            i
+        };
         let fresh = i >= self.responses.len() || self.responses[i].is_none();
         // A complete first frame needs no persistent per-stream state.
         let fin = fin || (offset == 0 && fresh
@@ -363,6 +386,7 @@ impl Connection {
             self.consumed += data.len() as u64;
             Some(code)
         } else {
+            if i == self.streams.len() { self.promote(id + 4); }
             if i >= self.responses.len() { self.responses.resize_with(i + 1, || None); }
             let stream = self.responses[i].get_or_insert_with(|| Response::new(WINDOW));
             if offset + data.len() as u64 > stream.credit { return None; }
@@ -379,7 +403,8 @@ impl Connection {
         }
         if let Some(code) = status {
             if code < 300 { counts.success += 1; } else { counts.other += 1; }
-            self.remove_stream(i);
+            if i == self.streams.len() { self.first += 4; }
+            else { self.remove_stream(i); }
         } else {
             let stream = self.responses[i].as_mut()?;
             if stream.credit - stream.input.offset >= WINDOW / 2 { return Some(()); }
@@ -405,6 +430,7 @@ impl Connection {
                     r.int()?; r.int()?;
                     if id % 4 != 0 || id >= self.next { return None; }
                     if id + 4 == self.next { self.partial = 0; }
+                    self.promote(id + 4);
                     if let Some(i) = self.locate(id) {
                         self.remove_stream(i);
                         counts.errors += 1;
@@ -537,17 +563,15 @@ impl Connection {
             // request spans packets. Only the last stream can be partial.
             while self.out.len() <= last_start {
                 if self.partial == 0 {
-                    if self.draining || self.streams.len() >= worker.budget.pool.parallel as usize
+                    if self.draining || self.active() >= worker.budget.pool.parallel as usize
                         || self.next >= id_limit
                         || self.written + size > self.max_data { break; }
                     if !self.reserved && (!keep || !worker.budget.take()) { break; }
                     self.reserved = false;
-                    if self.streams.len() == 1 && self.hints.is_empty() {
+                    if self.hints.is_empty() && self.active() == 1 {
                         let limit = worker.budget.pool.parallel.min(1024) as usize;
                         self.hints.resize(limit.next_power_of_two(), 0);
                     }
-                    self.remember(self.next, self.streams.len());
-                    self.streams.push(self.next);
                     self.next += 4;
                     self.written += size;
                     // Write the type, ID and length with one capacity check.
@@ -587,7 +611,7 @@ impl Connection {
             // Once every stream slot is occupied and the last request fits,
             // this socket needs no further packet before the batch flush.
             let defer = worker.defer && crate::schedule::quic_defer(
-                self.confirmed, self.partial, self.streams.len(), worker.budget.pool.parallel);
+                self.confirmed, self.partial, self.active(), worker.budget.pool.parallel);
             self.transmit(2, frames, defer)?;
             if defer {
                 if !worker.sends.push(self.slot) { self.send_datagram()?; }
@@ -596,14 +620,14 @@ impl Connection {
         }
         // MAX_STREAMS can arrive after the last response FIN. Hold one
         // request ticket while waiting for credit instead of reconnecting.
-        if self.streams.is_empty() && !self.reserved && keep && !self.draining {
+        if self.first == self.next && self.streams.is_empty() && !self.reserved && keep && !self.draining {
             self.reserved = worker.budget.take();
         }
         Some(())
     }
 
     fn outstanding(&self) -> u32 {
-        self.streams.len() as u32 + self.reserved as u32
+        self.active() as u32 + self.reserved as u32
     }
 
     fn ready(&mut self, worker: &mut Worker<'_>, keep: bool) -> Option<()> {
@@ -614,7 +638,7 @@ impl Connection {
                     // Level-triggered epoll will report any queued datagrams.
                     // Refill as soon as the last active stream completes.
                     // During the handshake keep draining until a request starts.
-                    if self.streams.is_empty() && self.next != 0 {
+                    if self.first == self.next && self.streams.is_empty() && self.next != 0 {
                         break;
                     }
                 }
@@ -659,5 +683,5 @@ impl Client for Connection {
         } else { 0 }
     }
 
-    fn extra_streams(&self) -> usize { self.streams.len().saturating_sub(1) }
+    fn extra_streams(&self) -> usize { self.active().saturating_sub(1) }
 }

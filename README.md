@@ -140,7 +140,7 @@ The proofs cover bounds and integer arithmetic when extracting frames from the r
 
 At the start of a run of complete frames, rthb can count consecutive responses in stream ID order and update connection credit once for the batch.
 The proof for `compact` checks that both frames carry the expected stream ID, that HEADERS starts with the indexed status 200 and that both payloads fit in the input and are at most 255 bytes each.
-After the first pair, `repeated` uses the previous two payload lengths to locate the next frame boundaries. It checks both actual lengths, frame types, flags, stream IDs and the indexed 200 status on every pair. A change in length sends the same bytes back through `compact`.
+After the first pair, `repeated` uses the previous two payload lengths to locate the next frame boundaries. It converts the expected stream ID to wire order once per pair and checks both frames against it. It also checks both lengths, frame types, flags and the indexed 200 status. A change in length sends the same bytes back through `compact`.
 If the entire unread buffer fits within the remaining connection credit before the next window update, the parser totals a run of equal DATA lengths by multiplying the length by the number of matching pairs. Near the threshold it checks credit after each pair.
 The batch ends at the first mismatch or the DATA frame that triggers a connection window update. The parser resumes at the first unconsumed byte.
 
@@ -229,7 +229,8 @@ For HTTP/2, the worker processes buffered records and then opens new streams in 
 Each connection reuses a batch of 13-byte indexed request frames and updates only the stream IDs. With no queued output, the worker sends the batch directly and saves any unsent suffix for a retry.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
-The connection stores active stream IDs separately and creates reassembly state only when a response needs further processing.
+Each connection tracks consecutive new request IDs as a range with a stride of four. Completing the first request in order advances the range without a lookup or an array update. The [proof for `pending`](src/quic/packing.rt) covers the number of IDs in an aligned range.
+When a response arrives out of order, the connection moves the skipped IDs into a lookup table. Fragmented responses also get a table entry and reassembly state.
 When the entire response and its FIN are available together, a successful `compact` check returns the status directly. Its proof guarantees a status of at least 200 and exact frame boundaries covering the whole response.
 Other responses use the verified `final_status` check at FIN. It requires a final status of at least 200, no outstanding payload and no unparsed bytes.
 At startup, rthb selects compact packing for encoded requests shorter than 64 bytes if the configured batch fits the single-packet estimate or compact packing is expected to save at least one packet.
@@ -312,7 +313,7 @@ For nonempty header names, a verified predicate checks the first and last bytes 
 Both header paths use the same verified check for duplicate `Content-Length` fields. Repeated values must agree numerically.
 For a fixed-length body, the parser consumes the rest of the current read in one step. The verified subtraction returns the exact number of bytes still needed and rejects a read containing more body bytes than remain.
 
-Each HTTP/1.1 worker can retain one parsed header block of up to 512 bytes, including the status line and final CRLF. This applies to reusable HTTP/1.1 responses with a positive fixed body length when the whole block arrives in the first read. The same logic runs after TLS decryption.
+Each HTTP/1.1 worker can retain one parsed header block of up to 512 bytes, including the status line and final CRLF. This applies to reusable HTTP/1.1 responses with a fixed body length, including an explicit `Content-Length: 0`, when the whole block arrives in the first read. A bodyless 304 response with a nonzero advertised length remains outside the cache. The same logic runs after TLS decryption.
 When two eligible blocks differ, the worker keeps the longest matching sequence of complete lines that includes the first `Content-Length` field of the final response. For example, if a request ID changes after a stable `Connection: keep-alive` field, the worker can reuse both the length and the connection decision. It checks the entire request ID field and all later fields on every response, including any `Connection: close`, duplicate lengths or transfer encodings.
 If an eligible block differs within the retained prefix and no shorter prefix qualifies, the worker clears the entry and skips the next 32 comparisons.
 

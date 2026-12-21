@@ -119,9 +119,10 @@ impl Connection {
                 return Outcome::Error;
             }
             self.last_progress = now;
-            let result = self.response.read(&buf[..n], &mut worker.headers);
+            // Growing preserves the received prefix. Do it before parsing so
+            // a complete response can return directly from the match.
             grow_buffer(buf, n, self.stream.plain());
-            return match result {
+            return match self.response.read(&buf[..n], &mut worker.headers) {
                 None => Outcome::Error,
                 Some(Some(done)) => Outcome::Complete(done),
                 Some(None) => {

@@ -233,6 +233,13 @@ http {{
             check(port, 1, trust=False, result=1)
             check(port, 1, "--server-name", "wrong.example", result=1)
             check(retry, 500, "-p", "10", connections=2)
+            # Reorder packets carrying many complete responses. Skipped
+            # streams must remain active when the next batch starts.
+            start = len((root / "requests.log").read_text().splitlines())
+            with loss(port) as relay:
+                check(relay, 257, "-p", "97", path="/logged")
+            ports = (root / "requests.log").read_text().splitlines()[start:]
+            assert len(ports) == 257 and len(set(ports)) == 1
             with loss(retry) as relay:
                 check(relay, 2, path="/fragmented.bin")
             with loss(retry) as relay:

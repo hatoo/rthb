@@ -329,6 +329,20 @@ impl Session {
         Some(())
     }
 
+    // Keep the repeated-response loop separate from the transport and
+    // refill state so both header prefixes and the stride stay in registers.
+    #[inline(never)]
+    fn repeated_run(mut bytes: &[u8], first: u32, next: u32, h: u8, d: u8) -> (&[u8], u32) {
+        let stride = 18 + h as usize + d as usize;
+        // Stream IDs are 31-bit. Use a wider cursor for the two-step increment.
+        let mut cursor = first as usize;
+        while cursor < next as usize && frames::repeated(bytes, cursor as u32, h, d) {
+            bytes = &bytes[stride..];
+            cursor += 2;
+        }
+        (bytes, cursor as u32)
+    }
+
     fn read(&mut self, mut bytes: &[u8], counts: &mut Counts) -> Option<()> {
         if !self.partial.is_empty() {
             // Complete the header first. Only buffer the rest of the frame
@@ -378,12 +392,9 @@ impl Session {
                 if bytes.len() > remaining.saturating_sub(credit) { continue; }
                 let start = id;
                 let h = (used - 18 - data) as u8;
-                let d = data as u8;
-                let stride = 18 + h as usize + d as usize;
-                while id < self.next && frames::repeated(bytes, id, h, d) {
-                    bytes = &bytes[stride..];
-                    id += 2;
-                }
+                let (rest, end) = Self::repeated_run(bytes, id, self.next, h, data as u8);
+                bytes = rest;
+                id = end;
                 credit += frames::pending(start, id) * data;
             }
             counts.success += frames::pending(self.first, id) as u64;
