@@ -324,7 +324,17 @@ impl Connection {
             let i = self.hints[(id as usize >> 2) & (self.hints.len() - 1)];
             if i < self.streams.len() && self.streams[i] == id { return Some(i); }
         }
-        self.streams.iter().position(|&s| s == id)
+        let mut pos = 0;
+        while self.streams.len() - pos >= 4 {
+            let mask = packing::matches4(&self.streams[pos..], id);
+            if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
+            pos += 4;
+        }
+        while pos < self.streams.len() {
+            if self.streams[pos] == id { return Some(pos); }
+            pos += 1;
+        }
+        None
     }
 
     fn remember(&mut self, id: u64, index: usize) {

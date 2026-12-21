@@ -1,10 +1,14 @@
+from Rattle.rthb.crate.needs use http-scan-pair-returns-clause-exact-goal
+from Rattle.rthb.crate.needs use quic-packing-matches4-returns-clause-lanes-goal
+from Rattle.rthb.crate.needs use http-scan-colons32-returns-clause-lanes-goal
+from Rattle.rthb.crate.needs use http-scan-newlines16-returns-clause-lanes-goal
 from Rattle.rthb.crate.needs use http-scan-key_with_len-returns-clause-exact-goal, http-scan-identical-returns-then-len-gt32-clause-exact-goal
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.rthb.crate.needs use http-scan-scalar-returns-clause-exact-goal, http-scan-identical-loop-bytes-preserved-goal, http-scan-identical-returns-clause-exact-goal
 from RattleGenerated.Prelude use ThisTarget
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
-from Rattle.core.specs.Numbers.Simd use bitmask, zip_with
+from Rattle.core.specs.Numbers.Simd use all, both, bitmask
 from Rattle.rthb.crate.needs use http-scan-colons-returns-clause-lanes-goal, http-scan-newlines-returns-clause-lanes-goal
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌-◌, ◌+◌
 from native.Bits use test_bit, test_bit-bit_and, test_bit_def, zero-test_bit
@@ -15,21 +19,36 @@ from native.Nat use min-eq_left
 from native.Bool use eqb
 from native.List use
     take-add, take-length, take-take, get_or, get_or-replicate, get_or-take, length, length-replicate, length-take_of_le, replicate, take
-from std.Bool use false
-from std.List use List
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌, zip_with
 from std.Path use ◌∙◌, ◌≡◌
 
 pub mod Reservations
 
--- The i-th mask bit tests the i-th byte of the original slice for the delimiter.
-delimiter_lane : (width byte : ℕ) (xs : List ℕ) (i : ℕ) → width ≤ length xs → i < width →
-    test_bit (bitmask (zip_with eqb (take width xs) (replicate width byte))) i ≡ eqb (get_or xs i 0) byte
-delimiter_lane width byte xs i fits valid =
+-- Each mask bit compares the corresponding element with the broadcast value.
+splat_lane : (width value : ℕ) (xs : List ℕ) (i : ℕ) → width ≤ length xs → i < width →
+    test_bit (bitmask (zip_with eqb (take width xs) (replicate width value))) i ≡ eqb (get_or xs i 0) value
+splat_lane width value xs i fits valid =
     test_bit-bitmask _ i
-    ∙ get_or-zip_with eqb (take width xs) (replicate width byte) i 0 0 false
+    ∙ get_or-zip_with eqb (take width xs) (replicate width value) i 0 0 false
         (omega only (valid, length-take_of_le width xs fits))
-        (omega only (valid, length-replicate {A = ℕ} width byte))
-    ∙ λ j. eqb (get_or-take width xs i 0 valid j) (get_or-replicate {A = ℕ} byte 0 width valid j)
+        (omega only (valid, length-replicate {A = ℕ} width value))
+    ∙ λ j. eqb (get_or-take width xs i 0 valid j) (get_or-replicate {A = ℕ} value 0 width valid j)
+
+-- AND the two equality masks before reducing. Equal lengths ensure
+-- that zip_with cannot hide an unmatched tail of either comparison.
+pair_exact : (a b x y : List ℕ) → length a ≡ length b → length a ≡ length x → length a ≡ length y →
+    all (zip_with both (zip_with eqb a b) (zip_with eqb x y)) ≡ true → a ≡ b × x ≡ y
+unfolding zip_with
+pair_exact [] [] [] [] _ _ _ _ = grind
+pair_exact [] [] [] (_ ∷ _) ab ax ay hit = grind
+pair_exact [] [] (_ ∷ _) _ ab ax ay hit = grind
+pair_exact [] (_ ∷ _) _ _ ab ax ay hit = grind
+pair_exact (_ ∷ _) [] _ _ ab ax ay hit = grind
+pair_exact (_ ∷ _) (_ ∷ _) [] _ ab ax ay hit = grind
+pair_exact (_ ∷ _) (_ ∷ _) (_ ∷ _) [] ab ax ay hit = grind
+pair_exact (a ∷ rest_a) (b ∷ bs) (x ∷ xs) (y ∷ ys) ab ax ay hit =
+    grind (pair_exact rest_a bs xs ys (omega ab) (omega ax) (omega ay) (grind only hit))
 
 -- At loop exit the last block starts within the matched prefix.
 prefix_at_last : (xs : List ℕ) (i : ℕ) → length xs - 32 ≤ i →
@@ -38,13 +57,29 @@ prefix_at_last xs i fits =
     take-take (length xs - 32) i xs ∙ λ j. take (min-eq_left fits j) xs
 
 mod _ ⦃this_target : ThisTarget⦄ where
+  pub quic-packing-matches4-returns-clause-lanes {𝓁} : quic-packing-matches4-returns-clause-lanes-goal {𝓁}
+  quic-packing-matches4-returns-clause-lanes known i valid =
+    grind (splat_lane 4 known.args.id known.args.ids.now i known.requires valid)
+
   pub http-scan-newlines-returns-clause-lanes {𝓁} : http-scan-newlines-returns-clause-lanes-goal {𝓁}
   http-scan-newlines-returns-clause-lanes known i valid =
-    grind (delimiter_lane 32 10 known.args.bytes.now i known.requires valid)
+    grind (splat_lane 32 10 known.args.bytes.now i known.requires valid)
 
   pub http-scan-colons-returns-clause-lanes {𝓁} : http-scan-colons-returns-clause-lanes-goal {𝓁}
   http-scan-colons-returns-clause-lanes known i valid =
-    grind (delimiter_lane 16 58 known.args.bytes.now i known.requires valid)
+    grind (splat_lane 16 58 known.args.bytes.now i known.requires valid)
+
+  pub http-scan-newlines16-returns-clause-lanes {𝓁} : http-scan-newlines16-returns-clause-lanes-goal {𝓁}
+  http-scan-newlines16-returns-clause-lanes known i valid =
+    grind (splat_lane 16 10 known.args.bytes.now i known.requires valid)
+
+  pub http-scan-colons32-returns-clause-lanes {𝓁} : http-scan-colons32-returns-clause-lanes-goal {𝓁}
+  http-scan-colons32-returns-clause-lanes known i valid =
+    grind (splat_lane 32 58 known.args.bytes.now i known.requires valid)
+
+  pub http-scan-pair-returns-clause-exact {𝓁} : http-scan-pair-returns-clause-exact-goal {𝓁}
+  http-scan-pair-returns-clause-exact known hit =
+    pair_exact _ _ _ _ (grind known) (grind known) (grind known) (grind (known, hit))
 
   pub http-scan-scalar-returns-clause-exact {𝓁} : http-scan-scalar-returns-clause-exact-goal {𝓁}
   http-scan-scalar-returns-clause-exact known hit =

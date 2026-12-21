@@ -26,6 +26,26 @@ pub(super) fn colons(bytes: &[u8]) -> u64
     chunk.simd_eq(u8x16::splat(b':')).to_bitmask()
 }
 
+#[inline]
+#[total]
+pub(super) fn newlines16(bytes: &[u8]) -> u64
+    requires { 16 ≤ length bytes.now }
+    ensures lanes { (i : ℕ) → i < 16 → test_bit result i ≡ eqb (get_or bytes.now i 0) 10 }
+{
+    let chunk = u8x16::from_slice(bytes);
+    chunk.simd_eq(u8x16::splat(b'\n')).to_bitmask()
+}
+
+#[inline]
+#[total]
+pub(super) fn colons32(bytes: &[u8]) -> u64
+    requires { 32 ≤ length bytes.now }
+    ensures lanes { (i : ℕ) → i < 32 → test_bit result i ≡ eqb (get_or bytes.now i 0) 58 }
+{
+    let chunk = u8x32::from_slice(bytes);
+    chunk.simd_eq(u8x32::splat(b':')).to_bitmask()
+}
+
 // Status codes always have three digits. Short Content-Length values
 // use the same decoder with leading ASCII zeroes supplied by the caller.
 #[inline]
@@ -151,6 +171,17 @@ fn block(bytes: &[u8], previous: &[u8]) -> bool
 
 #[inline]
 #[total]
+fn pair(a: &[u8], b: &[u8], x: &[u8], y: &[u8]) -> bool
+    requires { 32 ≤ length a.now × 32 ≤ length b.now × 32 ≤ length x.now × 32 ≤ length y.now }
+    ensures exact { result ≡ true → take 32 a.now ≡ take 32 b.now × take 32 x.now ≡ take 32 y.now }
+{
+    let first = u8x32::from_slice(a).simd_eq(u8x32::from_slice(b));
+    let second = u8x32::from_slice(x).simd_eq(u8x32::from_slice(y));
+    (first & second).all()
+}
+
+#[inline]
+#[total]
 fn key_with_len(previous: &[u8], n: usize) -> &[u8]
     requires { length previous.now ≡ n }
     ensures exact { result.now ≡ previous.now }
@@ -170,15 +201,14 @@ fn identical(bytes: &[u8], previous: &[u8]) -> bool
     let mut i = 0;
     // Consume two consecutive vectors per loop, leaving 1–64 bytes.
     while bytes.len() - i > 64 {
-        if !block(&bytes[i..], &key[i..]) ||
-           !block(&bytes[i+32..], &key[i+32..]) { return false; }
+        if !pair(&bytes[i..], &key[i..], &bytes[i+32..], &key[i+32..]) { return false; }
         i += 64;
     }
     if bytes.len() < 32 { return scalar(bytes, previous); }
     // Always compare the final block. It may overlap the previous one.
     let last = bytes.len() - 32;
     if bytes.len() - i > 32 {
-        return block(&bytes[i..], &key[i..]) && block(&bytes[last..], &key[last..]);
+        return pair(&bytes[i..], &key[i..], &bytes[last..], &key[last..]);
     }
     block(&bytes[last..], &key[last..])
 }

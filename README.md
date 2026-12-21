@@ -231,6 +231,7 @@ Each connection reuses a batch of 13-byte indexed request frames and updates onl
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
 Each connection tracks consecutive new request IDs as a range with a stride of four. Completing the first request in order advances the range without a lookup or an array update. The [proof for `pending`](src/quic/packing.rt) covers the number of IDs in an aligned range.
 When a response arrives out of order, the connection moves the skipped IDs into a lookup table. Fragmented responses also get a table entry and reassembly state.
+If the lookup hint misses, [`matches4`](src/quic/packing.rt) compares four 64-bit stream IDs at a time. Each mask bit corresponds to one full ID comparison. The remaining one to three IDs are checked individually.
 When the entire response and its FIN are available together, a successful `compact` check returns the status directly. Its proof guarantees a status of at least 200 and exact frame boundaries covering the whole response.
 Other responses use the verified `final_status` check at FIN. It requires a final status of at least 200, no outstanding payload and no unparsed bytes.
 At startup, rthb selects compact packing for encoded requests shorter than 64 bytes if the configured batch fits the single-packet estimate or compact packing is expected to save at least one packet.
@@ -297,11 +298,10 @@ The model assumes the modification order and addition semantics of atomic operat
 
 ### HTTP/1.1 response parsing
 
-When reading status and header lines, rthb [scans for line feeds 32 bytes at a time using SIMD](src/http/scan.rt).
+When reading status and header lines, rthb [scans for line feeds](src/http/scan.rt) in 32-byte SIMD blocks, followed by a 16-byte block when available. It checks the last 0–15 bytes individually and handles CRLF pairs split across reads.
 The parser recognizes the exact line `Connection: keep-alive` and the prefix `Content-Length:` followed by a space directly.
-For other header lines at least 16 bytes long, rthb checks the first 16 bytes for a colon in one SIMD operation. If none is found, it continues at byte 17.
-The [AnTT proof](proofs/Lib.antt) shows that each bit in the 32-byte LF mask and the 16-byte colon mask matches the corresponding byte comparison.
-The parser checks any remaining bytes individually and handles CRLF pairs split across reads.
+For other fields at least 16 bytes long, rthb finds the first colon using 32-byte and 16-byte SIMD comparisons. A final 16-byte comparison can overlap bytes already known to contain no colon. All loads stay within the field.
+The [AnTT proof](proofs/Lib.antt) shows that each bit in both widths of the LF and colon masks matches the corresponding byte comparison.
 
 A dedicated loop processes consecutive complete header fields directly from the receive buffer. It stops at the blank line or saves a partial field for the next read.
 The verified length check accepts a buffered prefix and a new fragment exactly when their combined length is at most 65,536 bytes, counting CR and excluding LF. For a complete field, the length helper checks for a final CR and returns the length without it.
@@ -317,7 +317,7 @@ Each HTTP/1.1 worker can retain one parsed header block of up to 512 bytes, incl
 When two eligible blocks differ, the worker keeps the longest matching sequence of complete lines that includes the first `Content-Length` field of the final response. For example, if a request ID changes after a stable `Connection: keep-alive` field, the worker can reuse both the length and the connection decision. It checks the entire request ID field and all later fields on every response, including any `Connection: close`, duplicate lengths or transfer encodings.
 If an eligible block differs within the retained prefix and no shorter prefix qualifies, the worker clears the entry and skips the next 32 comparisons.
 
-The [verified helpers](src/http/scan.rt) check that the shortened prefix matches byte for byte, ends in CRLF strictly inside both blocks and reaches the nonzero minimum offset supplied by the parser. Keys shorter than 32 bytes use a slice comparison. Longer keys use 32-byte SIMD blocks. After checking that the slice lengths match, `key_with_len` gives both SIMD loads the same bound. Its proof shows that this preserves the entire cached key. Each loop iteration checks two blocks and advances 64 bytes. The tail uses one or two comparisons. If a partial block remains, the last comparison covers the final 32 bytes of the key, overlapping the previous block. The [loop invariant](proofs/Invariants.antt) records that all bytes before the current offset match. The [proof](proofs/Lib.antt) combines that prefix with the final comparison to show that a hit implies byte-for-byte equality over the entire key.
+The [verified helpers](src/http/scan.rt) check that the shortened prefix matches byte for byte, ends in CRLF strictly inside both blocks and reaches the nonzero minimum offset supplied by the parser. Keys shorter than 32 bytes use a slice comparison. Longer keys use 32-byte SIMD blocks. After checking that the slice lengths match, `key_with_len` gives both SIMD loads the same bound. Its proof shows that this preserves the entire cached key. Each iteration compares two 32-byte blocks and combines their equality masks with a vector AND before testing the result once. The inductive proof for `pair_exact` shows that a match implies equality in both blocks. The tail uses one or two comparisons. If a partial block remains, the last comparison covers the final 32 bytes of the key, overlapping the previous block. The [loop invariant](proofs/Invariants.antt) records that all bytes before the current offset match. The [proof](proofs/Lib.antt) combines that prefix with the final comparison to show that a hit implies byte-for-byte equality over the entire key.
 A partial status line puts the parser in a separate state, so a subsequent read cannot match a cached header in the middle of that line.
 On a cache hit, the suffix length is exactly the number of bytes left in the current read. The parser chooses the field boundary and handles the suffix as more headers or body data.
 

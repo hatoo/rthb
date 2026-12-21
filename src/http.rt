@@ -117,8 +117,35 @@ fn line_end(bytes: &[u8], mut pos: usize) -> usize {
         if mask != 0 { return pos + mask.trailing_zeros() as usize; }
         pos += 32;
     }
+    if bytes.len() - pos >= 16 {
+        let mask = scan::newlines16(&bytes[pos..]);
+        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
+        pos += 16;
+    }
     while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
     pos
+}
+
+// The final 16-byte load may overlap a block already known to contain
+// no colon. All loads stay within this field, including on malformed input.
+#[inline]
+fn field_colon(line: &[u8]) -> Option<usize> {
+    if line.len() < 16 { return line.iter().position(|&b| b == b':'); }
+    let mut pos = 0;
+    while line.len() - pos >= 32 {
+        let mask = scan::colons32(&line[pos..]);
+        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
+        pos += 32;
+    }
+    if line.len() - pos >= 16 {
+        let mask = scan::colons(&line[pos..]);
+        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
+        pos += 16;
+    }
+    if pos == line.len() { return None; }
+    let last = line.len() - 16;
+    let mask = scan::colons(&line[last..]);
+    if mask == 0 { None } else { Some(last + mask.trailing_zeros() as usize) }
 }
 
 impl Response {
@@ -170,15 +197,7 @@ impl Response {
                 return self.content_length(trim(&line[prefix.len()..]));
             }
         }
-        // Most field names end within the first 16 bytes. Resume after
-        // that block for longer names, including Transfer-Encoding.
-        let colon = if line.len() >= 16 {
-            let mask = scan::colons(line);
-            if mask != 0 { mask.trailing_zeros() as usize }
-            else { 16 + line[16..].iter().position(|&b| b == b':')? }
-        } else {
-            line.iter().position(|&b| b == b':')?
-        };
+        let colon = field_colon(line)?;
         let name = &line[..colon];
         if name.is_empty() || !scan::clean_edges(name[0], name[colon - 1]) {
             return None;

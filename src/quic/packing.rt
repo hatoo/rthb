@@ -1,5 +1,10 @@
 #![dialect(Rattle)]
 
+use core::simd::prelude::*;
+ghost { from native.Bits use test_bit };
+ghost { from native.List use get_or };
+ghost { from native.Bool use eqb };
+
 // Estimate the whole batch using a four-byte stream ID, a type byte
 // and a length byte. The actual per-frame guard covers eight-byte IDs.
 #[inline]
@@ -80,4 +85,14 @@ pub(super) fn pending(first: u64, next: u64) -> usize
     ensures bound { 4 * result ≤ next }
 {
     (next.saturating_sub(first) / 4) as usize
+}
+
+// Search four full stream IDs at a time after a stale lookup hint.
+#[inline]
+#[total]
+pub(super) fn matches4(ids: &[u64], id: u64) -> u64
+    requires { 4 ≤ length ids.now }
+    ensures lanes { (i : ℕ) → i < 4 → test_bit result i ≡ eqb (get_or ids.now i 0) id }
+{
+    u64x4::from_slice(ids).simd_eq(u64x4::splat(id)).to_bitmask()
 }

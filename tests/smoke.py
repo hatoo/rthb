@@ -25,6 +25,10 @@ BAD_FIELDS = [
     b"content-length:0\r\nContent-Length: 1",
     b"Content-Length: 0\r\nCONTENT-LENGTH:\t1",
     b"Content-Length: 0\r\nTransfer-Encoding: chunked",
+    # Only the first colon has a space before it. Skipping it would accept the field.
+    *(b"X" * (i - 1) + b" :v: ok" for i in (15, 16, 31, 32, 47, 48, 63, 64, 80)),
+    # No colon before CRLF, including the final overlapping SIMD block.
+    *(b"X" * n for n in (16, 17, 31, 33, 47, 48, 49, 63, 64, 65, 79, 95, 96, 97)),
 ]
 
 
@@ -75,11 +79,19 @@ class Handler(socketserver.StreamRequestHandler):
         if path == b"/bare-end":
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
             return
+        if path.startswith(b"/simd-tail/"):
+            # The final field, blank line and body occupy 16–31 bytes.
+            # The colon terminates the name at the last possible byte.
+            size = int(path.rsplit(b"/", 1)[1])
+            field = b"X" * (size - 6) + b":"
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n" +
+                             field + b"\r\n\r\n:")
+            return
         if path == b"/lines":
             # Place LF in every lane of the second 32-byte block.
             lines = b"".join(b"X: " + b"x" * (28 + i) + b"\r\n" for i in range(32))
             # Exercise the first colon in every valid SIMD lane and past the block.
-            lines += b"".join(b"X" * i + b": value:with:colons\r\n" for i in range(1, 19))
+            lines += b"".join(b"X" * i + b": value:with:colons\r\n" for i in range(1, 82))
             self.wfile.write(b"HTTP/1.1 200 OK\r\n" + lines + b"X-Long: " + b"x" * 8192 +
                              b"\r\nCoNtEnT-LeNgTh: 2\r\nConnection: Keep-Alive\r\n\r\nOK")
             assert self.rfile.readline().startswith(b"GET /lines ")
@@ -414,6 +426,8 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/split-fields", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/bare-end", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
+    for size in range(16, 32):
+        check(f"/simd-tail/{size}", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     for path in ("/empty-name", "/missing-colon"):
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
     check("/bare-lf", 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")
