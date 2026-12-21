@@ -45,3 +45,28 @@ pub(crate) fn saves_packet(size: usize, streams: u32) -> bool
     let packets = (bytes - 1) / 1024;
     packets * (1100 / frame) >= streams as usize
 }
+
+// Exclusive start bound for a whole short STREAM frame. The general
+// layout leaves 20 bytes for a header even when no offset is needed.
+#[inline]
+#[total]
+pub(super) fn whole_limit(size: usize, compact: bool) -> usize
+    ensures short { 0 < result → size < 64 }
+    ensures compact_room { compact ≡ true → size < 64 → result + size + 10 + 16 ≡ 1121 }
+    ensures general_room { compact ≡ false → size < 64 → result + size + 20 ≡ 1025 }
+    ensures progress { size < 64 → 0 < result }
+{
+    if size >= 64 { 0 } else if compact { 1095 - size } else { 1005 - size }
+}
+
+// Convert MAX_STREAMS into an exclusive ID bound once per refill.
+#[inline]
+#[total]
+pub(super) fn id_limit(streams: u64) -> u64
+    ensures protocol { result ≤ 4611686018427387904 }
+    ensures peer { result ≤ streams * 4 }
+    ensures exact { streams ≤ 1152921504606846976 → result ≡ streams * 4 }
+    ensures capped { 1152921504606846976 ≤ streams → result ≡ 4611686018427387904 }
+{
+    streams.min(1152921504606846976) * 4
+}

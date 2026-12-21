@@ -216,9 +216,10 @@ It always waits for the response to finish before sending another request on the
 HTTP/1.1 and HTTP/3 workers store deferred sends in a [fixed-size stack](src/schedule.rt) of 64 connection IDs, matching the maximum epoll batch size. The verified operations preserve the capacity bound and return the most recently stored ID first. If the stack is full, the worker sends immediately.
 
 With plain HTTP/1.1 and Keep-Alive, a worker in a multi-worker run can also pause for 64 µs on the first empty poll after a batch if it has at least 32 occupied connection slots.
-This gives more sockets time to become readable together.
+With at least eight workers, a worker with 48 or more occupied slots pauses for 128 µs instead. This gives more sockets time to become readable together and can add latency.
 
 For HTTP/2, the worker processes buffered records and then opens new streams in batches to reduce the number of writes.
+Each connection reuses a batch of 13-byte indexed request frames and updates only the stream IDs. With no queued output, the worker sends the batch directly and saves any unsent suffix for a retry.
 
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
 The connection stores active stream IDs separately and creates reassembly state only when a response needs further processing.
@@ -227,6 +228,7 @@ At startup, rthb selects compact packing for encoded requests shorter than 64 by
 The estimate assumes four-byte stream IDs and a full batch. Actual packet counts depend on stream IDs, control frames and available streams.
 In compact mode each request uses a single STREAM frame with a one-byte length. If the frame would cross the packing limit, it starts in the next packet.
 The [packing calculation](src/quic/packing.rt) reserves up to 10 bytes for the frame header and 16 bytes for an ACK within the 1,120-byte frame budget. Larger requests can span multiple packets.
+For requests shorter than 64 bytes that fit in the current packet, the encoder appends the STREAM header in one operation for one-, two- and four-byte stream IDs. The proofs for `whole_limit` and `id_limit` cover the space reserved for a complete short request and the stream ID limit imposed by the peer and QUIC.
 The [ACK range predicate](src/quic/ack.rt) is proved to match exactly the packet numbers in the inclusive range within the specified packet number space.
 Each connection can reuse up to eight spare send buffers from acknowledged application packets. The `cache` predicate checks the packet number space and the eight-buffer limit.
 For multiplexed connections, a table of up to 1,024 entries maps stream IDs to candidate positions. The worker checks the full ID and falls back to a linear search on a miss.
@@ -268,7 +270,7 @@ The [scheduling code](src/schedule.rt) has proofs for the following calculations
 - Each nonempty epoll result adds one credit up to a maximum of eight. An empty result removes four credits down to a minimum of zero. Two consecutive empty results always exhaust the polling budget.
 - The send batching predicate requires at least eight ready events and either TLS or plain HTTP/1.1 with Keep-Alive.
 - Each incomplete plain HTTP/1.1 read reduces the budget, which starts at 17. The fourth read reduces the budget to zero, five or thirteen. After the fourth read, a positive result requires a known, nonzero body remainder no larger than the remaining read count times the buffer size.
-- The separate HTTP/1.1 batching wait calculation returns 64 µs for at least 32 occupied slots and zero below that threshold.
+- The HTTP/1.1 batching wait is zero below 32 occupied slots, 128 µs for at least 48 occupied slots with eight or more workers, and 64 µs otherwise.
 - The HTTP/2 multiplier follows the CPU and worker thresholds above. The scaled wait equals the product within its range and is capped at 1,000 µs even on multiplication overflow.
 - The HTTP/3 scan decision uses the exact capacity cutoff of 32 or 1,000 additional streams for the selected CPU policy.
 - The HTTP/3 send predicate accepts exactly the three connection conditions above. The proof covers the predicate alone, excluding packet delivery and event ordering.
@@ -353,7 +355,7 @@ Choose counts smaller than the number of available CPUs. For example, use `--ser
 
 After building, run `python3 tests/smoke.py` to start temporary local servers and test aggregation across threads, connection reuse with Keep-Alive enabled and disabled, concurrency, fragmented responses, timeouts, refused connections, and exit codes.
 
-`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on the first GET and the next two keep-alive GETs. It also checks that a full write after a 5 MiB response preserves read interest before a later write needs a retry.
+`python3 tests/short_write.py` uses Linux `strace` fault injection to check retries after interrupted, would-block, and partial sends on the first GET and the next two keep-alive GETs. It also checks that a full write after a 5 MiB response preserves read interest before a later write needs a retry. The h2c cases inject the same faults into a two-frame batch and check the remaining bytes and the next batch.
 
 `python3 tests/h2c.py` uses a local server to test HTTP/2 multiplexing, out-of-order responses, fragmented headers, PING, GOAWAY, and RST_STREAM.
 `python3 tests/tls.py` generates temporary certificates with the `openssl` command and tests HTTPS, HTTP/2 multiplexing, SNI, ALPN, and certificate errors locally.

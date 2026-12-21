@@ -114,6 +114,21 @@ pub(super) fn http1_coalesce_target(slots: usize, free: usize) -> usize
     if slots.saturating_sub(free) >= 32 { 64 } else { 0 }
 }
 
+// When many workers can each fill at least three quarters of an epoll
+// batch, allow more replies to arrive after the first empty poll.
+#[inline]
+#[total]
+pub(super) fn http1_burst_target(slots: usize, free: usize, workers: u32) -> usize
+    ensures sparse { slots < free + 32 → result ≡ 0 }
+    ensures moderate { free + 32 ≤ slots → slots < free + 48 → result ≡ 64 }
+    ensures few { free + 32 ≤ slots → workers < 8 → result ≡ 64 }
+    ensures dense { free + 48 ≤ slots → 8 ≤ workers → result ≡ 128 }
+    ensures bounded { result ≤ 128 }
+{
+    if workers >= 8 && slots.saturating_sub(free) >= 48 { return 128; }
+    http1_coalesce_target(slots, free)
+}
+
 #[total]
 pub(super) fn spare_cpus(workers: u32, cpus: usize) -> bool
     ensures contended { cpus < workers * 2 → result ≡ false }

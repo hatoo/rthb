@@ -77,6 +77,9 @@ struct Session {
     end_stream: bool,
     headers: Vec<u8>,
     partial: Vec<u8>,
+    // Scheme and HPACK references are fixed while indexing is enabled.
+    // Reuse the largest batch, patching only the four stream ID bytes.
+    templates: Vec<[u8; 13]>,
     out: Vec<u8>,
     sent: usize,
 }
@@ -101,7 +104,7 @@ impl Session {
             indexed: encode::fits(request.len()), reset_table: false,
             settings: false, draining: false, consumed: 0,
             continuation: 0, end_stream: false, headers: Vec::new(),
-            partial: Vec::new(), out, sent: 0,
+            partial: Vec::new(), templates: Vec::new(), out, sent: 0,
         };
         session.open_literal(request);
         session
@@ -404,6 +407,7 @@ impl Connection {
             if self.stream.blocked() { return Some(()); }
             read = self.stream.pending;
         }
+        let mut direct = 0usize;
         // Start one stream with the preface, then respect the server's SETTINGS.
         if h2.settings && keep && !h2.draining && h2.continuation == 0 {
             let limit = worker.budget.pool.parallel.min(h2.peer_limit) as usize;
@@ -429,15 +433,22 @@ impl Connection {
                         }
                     }
                 }
-                let mut frame = encode::indexed(0, 0, 0, 0, h2.root, h2.tls);
+                if h2.templates.len() < count {
+                    h2.templates.resize(count, encode::indexed(0, 0, 0, 0, h2.root, h2.tls));
+                }
                 let mut id = h2.next;
-                for _ in 0..count {
+                for frame in &mut h2.templates[..count] {
                     let [a, b, c, d] = id.to_be_bytes();
                     id += 2;
-                    encode::set_id(&mut frame, a, b, c, d);
-                    h2.out.extend_from_slice(&frame);
+                    encode::set_id(frame, a, b, c, d);
                 }
                 h2.next = id;
+                if h2.out.is_empty() {
+                    direct = count;
+                } else {
+                    // Control frames and partially sent requests go first.
+                    h2.out.extend_from_slice(h2.templates[..count].as_flattened());
+                }
             } else {
                 while h2.active() < limit && h2.next <= 0x7fff_ffff
                     && h2.out.len() < 65536 && worker.budget.take() {
@@ -448,24 +459,36 @@ impl Connection {
         if h2.active() == 0 || h2.out.len() > 1024 * 1024 {
             return None;
         }
-        if h2.sent < h2.out.len() {
-            match self.stream.write(worker.ep, slot, &h2.out[h2.sent..]) {
+        if direct != 0 || h2.sent < h2.out.len() {
+            let bytes = if direct != 0 {
+                h2.templates[..direct].as_flattened()
+            } else {
+                &h2.out[h2.sent..]
+            };
+            let written = match self.stream.write(worker.ep, slot, bytes) {
                 Ok(0) => return None,
                 Ok(n) => {
-                    h2.sent += n;
                     self.progress = now;
-                    if h2.sent == h2.out.len() {
-                        h2.out.clear();
-                        h2.sent = 0;
-                    } else if h2.sent >= 65536 {
-                        h2.out.copy_within(h2.sent.., 0);
-                        h2.out.truncate(h2.out.len() - h2.sent);
-                        h2.sent = 0;
-                    }
+                    n
                 }
-                Err(e) => match e {
-                    ErrorKind::WouldBlock | ErrorKind::Interrupted => {}
-                    _ => return None,
+                Err(ErrorKind::WouldBlock) | Err(ErrorKind::Interrupted) => 0,
+                Err(_) => return None,
+            };
+            if direct != 0 {
+                // A retry must see the original bytes even after the next refill.
+                if written < direct * 13 {
+                    let bytes = h2.templates[..direct].as_flattened();
+                    h2.out.extend_from_slice(&bytes[written..]);
+                }
+            } else {
+                h2.sent += written;
+                if h2.sent == h2.out.len() {
+                    h2.out.clear();
+                    h2.sent = 0;
+                } else if h2.sent >= 65536 {
+                    h2.out.copy_within(h2.sent.., 0);
+                    h2.out.truncate(h2.out.len() - h2.sent);
+                    h2.sent = 0;
                 }
             }
         }

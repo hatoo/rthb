@@ -161,6 +161,7 @@ struct Work {
     batch: usize,
     parallel: u32,
     compact_quic: bool,
+    http1_workers: u32,
     http2_scale: u32,
     spare_cpus: bool,
     coalesce: bool,
@@ -360,7 +361,7 @@ fn drive<C: Client>(worker: &mut Worker<'_>, addr: SocketAddr, limit: u32, keep_
         // has one slot per socket, so no stream scan is needed.
         if n == 0 && after_batch && coalesce && !worker.budget.exhausted {
             let target = if pool.parallel == 0 {
-                schedule::http1_coalesce_target(slots.len(), free.len())
+                schedule::http1_burst_target(slots.len(), free.len(), pool.http1_workers)
             } else {
                 // Count live streams beyond the first per socket.
                 let mut extra = 0usize;
@@ -458,6 +459,7 @@ fn benchmark(addr: SocketAddr, request: &[u8], count: Option<u32>, duration: Opt
         batch,
         parallel,
         compact_quic: http3 && (quic::compact(request.len(), parallel) || quic::saves_packet(request.len(), parallel)),
+        http1_workers: if parallel == 0 { workers } else { 0 },
         http2_scale: schedule::http2_scale(workers, cpus),
         spare_cpus: schedule::spare_cpus(workers, cpus),
         tls,

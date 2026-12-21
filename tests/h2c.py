@@ -103,6 +103,22 @@ with client(5100, (5100, 0, 0), "-p", "6000") as server:
             assert read_frame(reader) == (1, 5, sid, b"\x82\x86\xbf\xbe")
         conn.sendall(b"".join(frame(1, 5, sid, b"\x88") for sid in range(3, 2 * 5100, 2)))
 
+# Refill a full window, then shorter prefixes of the same template.
+# Check every byte, including the stream ID carry from 255 to 257.
+with client(135, (135, 0, 0), "-p", "8") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0) + ok)
+        assert read_frame(reader) == (4, 1, 0, b"")
+        first = 3
+        for count in [8] * 16 + [6]:
+            ids = range(first, first + count * 2, 2)
+            for sid in ids:
+                assert read_frame(reader) == (1, 5, sid, b"\x82\x86\xbf\xbe")
+            conn.sendall(b"".join(frame(1, 4, sid, b"\x88") + frame(0, 1, sid, b"x")
+                                  for sid in ids))
+            first += count * 2
+
 # A lower peer limit can temporarily leave more active streams than
 # allowed. Do not open stream 5 until both previous streams have closed.
 with client(3, (3, 0, 0), "-p", "4") as server:
