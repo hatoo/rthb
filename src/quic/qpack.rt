@@ -38,6 +38,7 @@ ghost { from native.List use get_elem? };
 #[inline]
 #[total]
 pub(super) fn compact(bytes: &[u8]) -> Option<u32>
+    ensures final_code { (code : ℕ) → result ≡ Some code → 200 ≤ code }
     ensures prefix {
         (code : ℕ) → result ≡ Some code →
         get_elem? bytes.now 0 ≡ Some 1 × get_elem? bytes.now 2 ≡ Some 0 ×
@@ -60,13 +61,14 @@ pub(super) fn compact(bytes: &[u8]) -> Option<u32>
         get_elem? bytes.now (h + 2) ≡ Some 0 → get_elem? bytes.now (h + 3) ≡ Some d →
         result ≢ None }
 {
-    if bytes.len() < 7 || bytes[0] != 1 || bytes[2] != 0 || bytes[3] != 0 { return None; }
+    if bytes.len() < 7 || bytes[0] != 1 || u16::from_be_bytes([bytes[2], bytes[3]]) != 0 { return None; }
     let h = bytes[1] as usize;
     if h < 3 || h >= 64 || h + 4 > bytes.len() { return None; }
     let len = bytes[h + 3] as usize;
     if bytes[h + 2] != 0 || len >= 64 || h + 4 + len != bytes.len() { return None; }
     let tag = bytes[4];
-    if tag < 217 || tag > 220 { return None; }
+    if tag == 217 { return Some(200); }
+    if tag < 218 || tag > 220 { return None; }
     indexed((tag - 192) as u16)
 }
 

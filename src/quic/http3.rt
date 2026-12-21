@@ -70,8 +70,11 @@ struct Frames {
 }
 
 pub(super) fn complete(data: &[u8]) -> Option<u32> {
+    // A compact hit already proves a final status and two complete frames.
+    // With FIN known, there is no streaming state to initialize or finish.
+    if let Some(code) = qpack::compact(data) { return Some(code); }
     let mut frames = Frames::new();
-    let used = frames.parse(data)?;
+    let used = frames.parse_general(data)?;
     frames.finish(data.len() - used)
 }
 
@@ -111,6 +114,10 @@ impl Frames {
                 return Some(bytes.len());
             }
         }
+        self.parse_general(bytes)
+    }
+
+    fn parse_general(&mut self, bytes: &[u8]) -> Option<usize> {
         let mut r = Reader::new(bytes);
         let mut used = 0;
         while r.left() > 0 {

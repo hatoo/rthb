@@ -151,25 +151,36 @@ fn block(bytes: &[u8], previous: &[u8]) -> bool
 
 #[inline]
 #[total]
+fn key_with_len(previous: &[u8], n: usize) -> &[u8]
+    requires { length previous.now ≡ n }
+    ensures exact { result.now ≡ previous.now }
+{
+    &previous[..n]
+}
+
+#[inline]
+#[total]
 fn identical(bytes: &[u8], previous: &[u8]) -> bool
     ensures exact { result ≡ true → bytes.now ≡ previous.now }
     ensures nonempty { result ≡ true → 0 < length bytes.now }
 {
     if bytes.is_empty() || bytes.len() != previous.len() { return false; }
+    // Carry the same bound on both slices through every SIMD load.
+    let key = key_with_len(previous, bytes.len());
     let mut i = 0;
     // Consume two consecutive vectors per loop, leaving 1–64 bytes.
     while bytes.len() - i > 64 {
-        if !block(&bytes[i..], &previous[i..]) ||
-           !block(&bytes[i+32..], &previous[i+32..]) { return false; }
+        if !block(&bytes[i..], &key[i..]) ||
+           !block(&bytes[i+32..], &key[i+32..]) { return false; }
         i += 64;
     }
     if bytes.len() < 32 { return scalar(bytes, previous); }
     // Always compare the final block. It may overlap the previous one.
     let last = bytes.len() - 32;
     if bytes.len() - i > 32 {
-        return block(&bytes[i..], &previous[i..]) && block(&bytes[last..], &previous[last..]);
+        return block(&bytes[i..], &key[i..]) && block(&bytes[last..], &key[last..]);
     }
-    block(&bytes[last..], &previous[last..])
+    block(&bytes[last..], &key[last..])
 }
 
 // On a hit the suffix is either more fields or the start of the body.

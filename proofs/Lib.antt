@@ -1,4 +1,4 @@
-from Rattle.rthb.crate.needs use http-scan-identical-returns-then-len-gt32-clause-exact-goal
+from Rattle.rthb.crate.needs use http-scan-key_with_len-returns-clause-exact-goal, http-scan-identical-returns-then-len-gt32-clause-exact-goal
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.rthb.crate.needs use http-scan-scalar-returns-clause-exact-goal, http-scan-identical-loop-bytes-preserved-goal, http-scan-identical-returns-clause-exact-goal
 from RattleGenerated.Prelude use ThisTarget
@@ -50,6 +50,9 @@ mod _ ⦃this_target : ThisTarget⦄ where
   http-scan-scalar-returns-clause-exact known hit =
     same_if_list_eq eqb known.args.bytes.now known.args.previous.now
         (grind (known, hit)) (λ x y same. grind only same)
+
+  pub http-scan-key_with_len-returns-clause-exact {𝓁} : http-scan-key_with_len-returns-clause-exact-goal {𝓁}
+  http-scan-key_with_len-returns-clause-exact known = grind (take-length known.args.previous.now)
 
   pub http-scan-identical-loop-bytes-preserved {𝓁} : http-scan-identical-loop-bytes-preserved-goal {𝓁}
   http-scan-identical-loop-bytes-preserved known =

@@ -342,19 +342,22 @@ with client(2, (2, 0, 0), "-p", "2") as server:
 
 # Stop a run of ordered pairs at the first WINDOW_UPDATE threshold.
 # The next pair contributes only to the following credit interval.
-with client(4, (4, 0, 0), "-p", "4") as server:
+with client(7, (7, 0, 0), "-p", "7") as server:
     conn, reader = accept(server)
     with conn, reader:
         conn.sendall(frame(4, 0, 0) + frame(4, 1, 0) + frame(1, 4, 1, b"\x88"))
         assert read_frame(reader) == (4, 1, 0, b"")
-        for sid in (3, 5, 7):
+        for sid in range(3, 14, 2):
             assert read_frame(reader)[:3] == (1, 5, sid)
+        # A run with equal DATA lengths must contribute exactly 3 * 123 bytes.
+        conn.sendall(b"".join(frame(1, 4, sid, b"\x88") + frame(0, 1, sid, b"x" * 123)
+                              for sid in (3, 5, 7)))
         conn.sendall(frame(0, 0, 1, b"x" * 16384) * 511 +
-                     frame(0, 0, 1, b"x" * 16381) + frame(6, 0, 0, b"boundary"))
+                     frame(0, 0, 1, b"x" * (16381 - 3 * 123)) + frame(6, 0, 0, b"boundary"))
         assert read_frame(reader) == (6, 1, 0, b"boundary")
-        conn.sendall(frame(1, 4, 3, b"\x88") + frame(0, 1, 3, b"ab") +
-                     frame(1, 4, 5, b"\x88") + frame(0, 1, 5, b"abc") +
-                     frame(1, 4, 7, b"\x88") + frame(0, 1, 7, b"abcd"))
+        conn.sendall(frame(1, 4, 9, b"\x88") + frame(0, 1, 9, b"ab") +
+                     frame(1, 4, 11, b"\x88") + frame(0, 1, 11, b"abc") +
+                     frame(1, 4, 13, b"\x88") + frame(0, 1, 13, b"abcd"))
         assert read_frame(reader) == (8, 0, 0, struct.pack("!I", 8 * 1024 * 1024 + 2))
         conn.sendall(frame(0, 1, 1))
 

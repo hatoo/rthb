@@ -372,13 +372,19 @@ impl Session {
                 bytes = &bytes[used..];
                 credit += data;
                 id += 2;
+                // If even the entire unread slice fits below the update
+                // threshold, count identical DATA sizes once for the run.
+                // Near the threshold compact keeps checking each pair.
+                if bytes.len() > remaining.saturating_sub(credit) { continue; }
+                let start = id;
                 let h = (used - 18 - data) as u8;
-                while id < self.next && credit < remaining &&
-                    frames::repeated(bytes, id, h, data as u8) {
-                    bytes = &bytes[used..];
-                    credit += data;
+                let d = data as u8;
+                let stride = 18 + h as usize + d as usize;
+                while id < self.next && frames::repeated(bytes, id, h, d) {
+                    bytes = &bytes[stride..];
                     id += 2;
                 }
+                credit += frames::pending(start, id) * data;
             }
             counts.success += frames::pending(self.first, id) as u64;
             self.first = id;
