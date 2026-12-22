@@ -8,8 +8,9 @@ ghost { from native.Bool use eqb };
 
 #[inline]
 #[total]
-pub(super) fn newlines(bytes: &[u8]) -> u64
+fn newlines(bytes: &[u8]) -> u64
     requires { 32 ≤ length bytes.now }
+    ensures width { result < 4294967296 }
     ensures lanes { (i : ℕ) → i < 32 → test_bit result i ≡ eqb (get_or bytes.now i 0) 10 }
 {
     let chunk = u8x32::from_slice(bytes);
@@ -18,8 +19,9 @@ pub(super) fn newlines(bytes: &[u8]) -> u64
 
 #[inline]
 #[total]
-pub(super) fn colons(bytes: &[u8]) -> u64
+fn colons(bytes: &[u8]) -> u64
     requires { 16 ≤ length bytes.now }
+    ensures width { result < 65536 }
     ensures lanes { (i : ℕ) → i < 16 → test_bit result i ≡ eqb (get_or bytes.now i 0) 58 }
 {
     let chunk = u8x16::from_slice(bytes);
@@ -28,8 +30,9 @@ pub(super) fn colons(bytes: &[u8]) -> u64
 
 #[inline]
 #[total]
-pub(super) fn newlines16(bytes: &[u8]) -> u64
+fn newlines16(bytes: &[u8]) -> u64
     requires { 16 ≤ length bytes.now }
+    ensures width { result < 65536 }
     ensures lanes { (i : ℕ) → i < 16 → test_bit result i ≡ eqb (get_or bytes.now i 0) 10 }
 {
     let chunk = u8x16::from_slice(bytes);
@@ -38,12 +41,94 @@ pub(super) fn newlines16(bytes: &[u8]) -> u64
 
 #[inline]
 #[total]
-pub(super) fn colons32(bytes: &[u8]) -> u64
+fn colons32(bytes: &[u8]) -> u64
     requires { 32 ≤ length bytes.now }
+    ensures width { result < 4294967296 }
     ensures lanes { (i : ℕ) → i < 32 → test_bit result i ≡ eqb (get_or bytes.now i 0) 58 }
 {
     let chunk = u8x32::from_slice(bytes);
     chunk.simd_eq(u8x32::splat(b':')).to_bitmask()
+}
+
+// Never load across the end of the received slice. The mask's least
+// significant set bit identifies the first newline, even across CR/LF splits.
+#[inline]
+#[total]
+fn line_end(bytes: &[u8], mut pos: usize) -> usize
+    requires { pos ≤ length bytes.now }
+    ensures range { pos ≤ result × result ≤ length bytes.now }
+{
+    while bytes.len() - pos >= 32 {
+        let mask = newlines(&bytes[pos..]) as u32;
+        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
+        pos += 32;
+    }
+    if bytes.len() - pos >= 16 {
+        let mask = newlines16(&bytes[pos..]) as u16;
+        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
+        pos += 16;
+    }
+    while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
+    pos
+}
+
+// The final 16-byte load may overlap a block already known to contain
+// no colon. All loads stay within this field, including on malformed input.
+#[inline]
+#[total]
+fn field_colon(line: &[u8]) -> Option<usize>
+    ensures range { (i : ℕ) → result ≡ Some i → i < length line.now }
+{
+    let mut pos = 0;
+    if line.len() < 16 {
+        while pos < line.len() {
+            if line[pos] == b':' { return Some(pos); }
+            pos += 1;
+        }
+        return None;
+    }
+    while line.len() - pos >= 32 {
+        let mask = colons32(&line[pos..]) as u32;
+        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
+        pos += 32;
+    }
+    if line.len() - pos >= 16 {
+        let mask = colons(&line[pos..]) as u16;
+        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
+        pos += 16;
+    }
+    if pos == line.len() { return None; }
+    let last = line.len() - 16;
+    let mask = colons(&line[last..]) as u16;
+    if mask == 0 { None } else { Some(last + mask.trailing_zeros() as usize) }
+}
+
+// Return the line without LF, plus the prefix through LF for a complete
+// line. An incomplete line ends at the end of the received slice.
+#[inline]
+#[total]
+pub(super) fn line(bytes: &[u8], start: usize) -> (&[u8], Option<&[u8]>)
+    requires { start ≤ length bytes.now }
+    ensures span {
+        (prefix : _) → result.1 ≡ Some prefix →
+        start + length result.0.now + 1 ≡ length prefix.now ×
+        length prefix.now ≤ length bytes.now × prefix.now ≡ take (length prefix.now) bytes.now }
+    ensures partial { result.1 ≡ None → start + length result.0.now ≡ length bytes.now }
+{
+    let end = line_end(bytes, start);
+    let part = &bytes[start..end];
+    if end == bytes.len() { (part, None) } else { (part, Some(&bytes[..end+1])) }
+}
+
+#[inline]
+#[total]
+pub(super) fn field(line: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures size {
+        (parts : _) → result ≡ Some parts →
+        length parts.0.now + 1 + length parts.1.now ≡ length line.now }
+{
+    let colon = field_colon(line)?;
+    Some((&line[..colon], &line[colon + 1..]))
 }
 
 // Status codes always have three digits. Short Content-Length values
@@ -224,6 +309,25 @@ pub(super) fn suffix_len(bytes: &[u8], header: &[u8]) -> Option<usize>
     let n = header.len();
     if n == 0 || n > bytes.len() || !identical(&bytes[..n], header) { return None; }
     Some(bytes.len() - n)
+}
+
+// Stop at the last complete line before a mismatch. shared_prefix
+// independently checks the proposed cut before it becomes a cache key.
+#[inline]
+#[total]
+pub(super) fn common_end(previous: &[u8], current: &[u8]) -> usize
+    ensures bounds { result ≤ length previous.now × result ≤ length current.now }
+{
+    let limit = previous.len().min(current.len());
+    let mut i = 0;
+    let mut end = 0;
+    while i < limit {
+        let byte = current[i];
+        if byte != previous[i] { break; }
+        i += 1;
+        if byte == b'\n' { end = i; }
+    }
+    end
 }
 
 // Only shorten a cached block at a complete field boundary supplied by

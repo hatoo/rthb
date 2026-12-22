@@ -366,7 +366,7 @@ impl Session {
                 if self.partial.len() < 9 + size { return Some(()); }
             }
             let mut data = std::mem::take(&mut self.partial);
-            if frames::parse(self, &data, counts)? != data.len() { return None; }
+            if !frames::remainder(self, &data, counts)?.is_empty() { return None; }
             data.clear();
             self.partial = data;
         }
@@ -409,8 +409,8 @@ impl Session {
             Self::account_data(&mut self.consumed, &mut self.out, credit);
             if bytes.is_empty() { return Some(()); }
         }
-        let used = frames::parse(self, bytes, counts)?;
-        self.partial.extend_from_slice(&bytes[used..]);
+        let rest = frames::remainder(self, bytes, counts)?;
+        self.partial.extend_from_slice(rest);
         Some(())
     }
 }
@@ -457,7 +457,7 @@ impl Connection {
             if self.stream.blocked() { return Some(()); }
             read = self.stream.pending;
         }
-        let mut direct = 0usize;
+        let mut direct: &[u8] = &[];
         // Start one stream with the preface, then respect the server's SETTINGS.
         if h2.settings && keep && !h2.draining && h2.continuation == 0 {
             let limit = worker.budget.pool.parallel.min(h2.peer_limit) as usize;
@@ -483,21 +483,19 @@ impl Connection {
                         }
                     }
                 }
-                if h2.templates.len() < count {
-                    h2.templates.resize(count, encode::indexed(0, 0, 0, 0, h2.root, h2.tls));
-                }
+                let batch = encode::templates(&mut h2.templates, count, h2.root, h2.tls);
                 let mut id = h2.next;
-                for frame in &mut h2.templates[..count] {
+                for frame in batch.iter_mut() {
                     let [a, b, c, d] = id.to_be_bytes();
                     id += 2;
                     encode::set_id(frame, a, b, c, d);
                 }
                 h2.next = id;
                 if h2.out.is_empty() {
-                    direct = count;
+                    direct = batch.as_flattened();
                 } else {
                     // Control frames and partially sent requests go first.
-                    h2.out.extend_from_slice(h2.templates[..count].as_flattened());
+                    h2.out.extend_from_slice(batch.as_flattened());
                 }
             } else {
                 while h2.active() < limit && h2.next <= 0x7fff_ffff
@@ -506,12 +504,12 @@ impl Connection {
                 }
             }
         }
-        if h2.active() == 0 || h2.out.len() > 1024 * 1024 {
+        if (h2.streams.is_empty() && frames::pending(h2.first, h2.next) == 0) || h2.out.len() > 1024 * 1024 {
             return None;
         }
-        if direct != 0 || h2.sent < h2.out.len() {
-            let bytes = if direct != 0 {
-                h2.templates[..direct].as_flattened()
+        if !direct.is_empty() || h2.sent < h2.out.len() {
+            let bytes = if !direct.is_empty() {
+                direct
             } else {
                 &h2.out[h2.sent..]
             };
@@ -524,11 +522,10 @@ impl Connection {
                 Err(ErrorKind::WouldBlock) | Err(ErrorKind::Interrupted) => 0,
                 Err(_) => return None,
             };
-            if direct != 0 {
+            if !direct.is_empty() {
                 // A retry must see the original bytes even after the next refill.
-                if written < direct * 13 {
-                    let bytes = h2.templates[..direct].as_flattened();
-                    h2.out.extend_from_slice(&bytes[written..]);
+                if written < direct.len() {
+                    h2.out.extend_from_slice(&direct[written..]);
                 }
             } else {
                 h2.sent += written;

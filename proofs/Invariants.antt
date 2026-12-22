@@ -2,6 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use take, ◌≡◌, None, Some, length, ℕ, ◌-◌, ◌<◌, ◌≢◌, ◌≤◌
+from Rattle.rthb.crate.given use quic-streams-uni-given
+from Rattle.rthb.crate.given use http-scan-common_end-given, http-scan-field_colon-given, http-scan-line_end-given
 from Rattle.rthb.crate.given use http-scan-identical-given, h2-frames-locate-given, h2-frames-parse-given, hpack-decode-status-given
 from native.List use get_elem?
 
@@ -29,4 +31,31 @@ http-scan-identical = record {
   loop-bytes = λ now. now.i ≤ length now.bytes.now ×
     take now.i now.bytes.now ≡ take now.i now.previous.now;
   loop-bytes-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub http-scan-line_end {𝓁} : http-scan-line_end-given {𝓁, _}
+http-scan-line_end = record {
+  loop-bytes = λ now. now.args.pos ≤ now.pos × now.pos ≤ length now.bytes.now;
+  loop-bytes-measure = λ now. length now.bytes - now.pos;
+  loop-pos = λ now. now.args.pos ≤ now.pos × now.pos ≤ length now.bytes.now;
+  loop-pos-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub http-scan-field_colon {𝓁} : http-scan-field_colon-given {𝓁, _}
+http-scan-field_colon = record {
+  loop-pos = λ now. now.pos ≤ length now.line.now;
+  loop-pos-measure = λ now. length now.line - now.pos;
+  loop-line = λ now. now.pos ≤ length now.line.now;
+  loop-line-measure = λ now. length now.line - now.pos;
+}
+
+abbrev pub http-scan-common_end {𝓁} : http-scan-common_end-given {𝓁, _}
+http-scan-common_end = record {
+  loop-i = λ now. now.end ≤ now.i × now.i ≤ now.limit;
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub quic-streams-uni {𝓁} : quic-streams-uni-given {𝓁, _}
+quic-streams-uni = record {
+  loop-i = λ now. now.i ≤ length now.streams.old;
 }

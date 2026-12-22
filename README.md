@@ -136,7 +136,7 @@ With `--disable-keep-alive`, rthb sends one request per connection and accepts o
 #### What the HTTP/2 proofs cover
 
 The [frame parser](src/h2/frames.rt) uses the standard Rattle dialect and [loop invariants](proofs/Invariants.antt).
-The proofs cover bounds and integer arithmetic when extracting frames from the receive buffer. They also show that the reported byte count never exceeds the input length.
+The proofs cover bounds and integer arithmetic when extracting frames from the receive buffer. They also show that the reported byte count never exceeds the input length. The parser uses this bound in `remainder` to return the unconsumed slice directly.
 
 At the start of a run of complete frames, rthb can count consecutive responses in stream ID order and update connection credit once for the batch.
 The proof for `compact` checks that both frames carry the expected stream ID, that HEADERS starts with the indexed status 200 and that both payloads fit in the input and are at most 255 bytes each.
@@ -166,6 +166,7 @@ The [request encoder](src/h2/encode.rt) also has verified contracts for the foll
 - `fits` checks whether the encoded length plus 79 bytes for field names and entry overhead fits within 4 KiB.
 - `indexed` preserves all four bytes of the stream ID and produces the expected 13 bytes for the root or non-root path and the selected `:scheme` (`http` or `https`).
 - `indexed_batch` calculates how many indexed frames can start before reaching the stream limit, exhausting stream IDs, or reaching 64 KiB of buffered output. The final frame can extend up to 12 bytes beyond that threshold. The remaining request count can further limit the batch.
+- `templates` proves that the number of frames in the pool never decreases, and that the borrowed slice contains exactly the requested number of frames. The worker reuses that slice for sending and for saving unsent bytes after a short write.
 - `set_id` replaces only the four stream ID bytes, so every request in a batch can reuse the same frame template.
 - `boundary` advances without passing the end of the input and keeps the payload within 16 KiB, including the one-byte table size update.
 - `control` selects the frame type and flags for a single frame or the first, intermediate, and final frames of a sequence.
@@ -232,6 +233,7 @@ Each connection reuses a batch of 13-byte indexed request frames and updates onl
 For HTTP/3, rthb parses in-order stream data directly from the receive buffer and retains unprocessed frame fragments and out-of-order data.
 Each connection tracks consecutive new request IDs as a range with a stride of four. Completing the first request in order advances the range without a lookup or an array update. The [proof for `pending`](src/quic/packing.rt) covers the number of IDs in an aligned range.
 When a response arrives out of order, the connection moves the skipped IDs into a lookup table. Fragmented responses also get a table entry and reassembly state.
+The [stream helpers](src/quic/streams.rt) prove that the index of a unidirectional stream is valid after lookup or insertion, and that a response slot exists after growing the reassembly table. A fragmented response keeps the same borrowed slot through the flow control update.
 If the lookup hint misses, [`matches4`](src/quic/packing.rt) compares four 64-bit stream IDs at a time. Each mask bit corresponds to one full ID comparison. The remaining one to three IDs are checked individually.
 When the entire response and its FIN are available together, a successful `compact` check returns the status directly. Its proof guarantees a status of at least 200 and exact frame boundaries covering the whole response.
 Other responses use the verified `final_status` check at FIN. It requires a final status of at least 200, no outstanding payload and no unparsed bytes.
@@ -303,6 +305,8 @@ When reading status and header lines, rthb [scans for line feeds](src/http/scan.
 The parser recognizes the exact line `Connection: keep-alive` and the prefix `Content-Length:` followed by a space directly.
 For other fields at least 16 bytes long, rthb finds the first colon using 32-byte and 16-byte SIMD comparisons. A final 16-byte comparison can overlap bytes already known to contain no colon. All loads stay within the field.
 The [AnTT proof](proofs/Lib.antt) shows that each bit in both widths of the LF and colon masks matches the corresponding byte comparison.
+The [loop invariants](proofs/Invariants.antt) bound the scan position by the input length. A nonzero 16-bit or 32-bit mask has fewer trailing zeros than its width, so the delimiter index stays inside the scanned block. The verified helpers return slices for the line and for the two sides of the colon.
+When comparing cached headers, `common_end` proves that the proposed cut fits in both blocks. The parser checks that it is a valid field boundary before reusing it.
 
 A dedicated loop processes consecutive complete header fields directly from the receive buffer. It stops at the blank line or saves a partial field for the next read.
 The verified length check accepts a buffered prefix and a new fragment exactly when their combined length is at most 65,536 bytes, counting CR and excluding LF. For a complete field, the length helper checks for a final CR and returns the length without it.

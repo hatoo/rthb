@@ -1,0 +1,27 @@
+// Prove each slot exists before lending a stream to the response parser.
+#![dialect(Rattle)]
+
+use super::{Input, Response, Uni};
+
+#[inline]
+pub(super) fn uni(streams: &mut Vec<Uni>, id: u64) -> &mut Uni
+    ensures size { length streams.old ≤ length streams.new × length streams.new ≤ length streams.old + 1 }
+{
+    let mut i = 0;
+    while i < streams.len() {
+        if streams[i].id == id { return &mut streams[i]; }
+        i += 1;
+    }
+    streams.push(Uni { id, input: Input::new(), kind: None, settings: false });
+    &mut streams[i]
+}
+
+// New streams may have an ID without a reassembly slot yet.
+#[inline]
+pub(super) fn response_slot(slots: &mut Vec<Option<Response>>, i: usize) -> Option<&mut Option<Response>>
+    ensures bound { (slot : _) → result ≡ Some slot → i < length slots.new }
+    ensures retained { length slots.old ≤ length slots.new }
+{
+    if i >= slots.len() { slots.resize_with(i.checked_add(1)?, || None); }
+    Some(&mut slots[i])
+}

@@ -37,11 +37,7 @@ impl HeaderCache {
         } else {
             // On a miss, retain only whole fields shared by both responses.
             // Check the proposed cut independently before changing the key.
-            let mut end = 0;
-            for i in 0..prefix.len().min(self.prefix.len()) {
-                if prefix[i] != self.prefix[i] { break; }
-                if prefix[i] == b'\n' { end = i + 1; }
-            }
+            let end = scan::common_end(&self.prefix, prefix);
             if !scan::shared_prefix(&self.prefix, prefix, through_length, end) {
                 self.prefix.clear();
                 self.skip = 32;
@@ -108,46 +104,6 @@ fn number(bytes: &[u8], radix: usize) -> Option<usize> {
     Some(value)
 }
 
-// Never load across the end of the received slice. The mask's least
-// significant set bit identifies the first newline, even across CR/LF splits.
-#[inline]
-fn line_end(bytes: &[u8], mut pos: usize) -> usize {
-    while bytes.len() - pos >= 32 {
-        let mask = scan::newlines(&bytes[pos..]);
-        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
-        pos += 32;
-    }
-    if bytes.len() - pos >= 16 {
-        let mask = scan::newlines16(&bytes[pos..]);
-        if mask != 0 { return pos + mask.trailing_zeros() as usize; }
-        pos += 16;
-    }
-    while pos < bytes.len() && bytes[pos] != b'\n' { pos += 1; }
-    pos
-}
-
-// The final 16-byte load may overlap a block already known to contain
-// no colon. All loads stay within this field, including on malformed input.
-#[inline]
-fn field_colon(line: &[u8]) -> Option<usize> {
-    if line.len() < 16 { return line.iter().position(|&b| b == b':'); }
-    let mut pos = 0;
-    while line.len() - pos >= 32 {
-        let mask = scan::colons32(&line[pos..]);
-        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
-        pos += 32;
-    }
-    if line.len() - pos >= 16 {
-        let mask = scan::colons(&line[pos..]);
-        if mask != 0 { return Some(pos + mask.trailing_zeros() as usize); }
-        pos += 16;
-    }
-    if pos == line.len() { return None; }
-    let last = line.len() - 16;
-    let mask = scan::colons(&line[last..]);
-    if mask == 0 { None } else { Some(last + mask.trailing_zeros() as usize) }
-}
-
 impl Response {
     pub fn new() -> Response {
         Response {
@@ -197,16 +153,15 @@ impl Response {
                 return self.content_length(trim(&line[prefix.len()..]));
             }
         }
-        let colon = field_colon(line)?;
-        let name = &line[..colon];
-        if name.is_empty() || !scan::clean_edges(name[0], name[colon - 1]) {
+        let (name, raw) = scan::field(line)?;
+        if name.is_empty() || !scan::clean_edges(name[0], name[name.len() - 1]) {
             return None;
         }
         if name == b"Content-Length" || name.eq_ignore_ascii_case(b"content-length") {
-            let value = trim(&line[colon + 1..]);
+            let value = trim(raw);
             return self.content_length(value);
         } else if name == b"Connection" || name.eq_ignore_ascii_case(b"connection") {
-            let value = trim(&line[colon + 1..]);
+            let value = trim(raw);
             if value == b"keep-alive" {
                 self.keep = true;
                 return Some(());
@@ -220,7 +175,7 @@ impl Response {
                 }
             }
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            let value = trim(&line[colon + 1..]);
+            let value = trim(raw);
             self.transfer = true;
             for token in value.split(|&b| b == b',') {
                 if self.chunked || trim(token).is_empty() {
@@ -381,15 +336,14 @@ impl Response {
                 Phase::Headers if self.line.is_empty() => {
                     // Stay in the header loop until a blank line or a split field.
                     while pos < bytes.len() {
-                        let end = line_end(bytes, pos);
-                        let part = &bytes[pos..end];
-                        if end == bytes.len() {
+                        let (part, prefix) = scan::line(bytes, pos);
+                        let Some(prefix) = prefix else {
                             if !scan::line_fits(0, part.len()) { return None; }
                             self.line.extend_from_slice(part);
                             return Some(None);
-                        }
+                        };
                         let len = scan::line_length(part.len(), *part.last()?)?;
-                        pos = end + 1;
+                        pos = prefix.len();
                         if len == 0 {
                             self.end_headers()?;
                             // An explicit zero length also gives an exact wire
@@ -398,7 +352,7 @@ impl Response {
                             if matches!(self.phase, Phase::Fixed) ||
                                (matches!(self.phase, Phase::Done) && self.has_length && self.remaining == 0) {
                                 if candidate && self.http11 && !self.close {
-                                    cache.remember(&bytes[..pos], self.code, self.remaining, through_length);
+                                    cache.remember(prefix, self.code, self.remaining, through_length);
                                 }
                                 return self.fixed(bytes.len() - pos);
                             }
@@ -413,13 +367,11 @@ impl Response {
                 }
                 _ => {
                     // Borrow complete lines, buffering only across read boundaries.
-                    let start = pos;
-                    pos = line_end(bytes, pos);
-                    let part = &bytes[start..pos];
+                    let (part, prefix) = scan::line(bytes, pos);
                     if !scan::line_fits(self.line.len(), part.len()) {
                         return None;
                     }
-                    if pos == bytes.len() {
+                    let Some(prefix) = prefix else {
                         // Encode freshness in the phase so a complete hit
                         // never has to load the line buffer's length.
                         if matches!(self.phase, Phase::Status) {
@@ -427,8 +379,8 @@ impl Response {
                         }
                         self.line.extend_from_slice(part);
                         return Some(None);
-                    }
-                    pos += 1;
+                    };
+                    pos = prefix.len();
                     if self.line.is_empty() {
                         if part.is_empty() || part[part.len() - 1] != b'\r' {
                             return None;

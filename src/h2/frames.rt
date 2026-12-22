@@ -41,7 +41,7 @@ fn final_data(id: u32, next: u32, kind: u8, flags: u8, size: usize, available: u
     kind == DATA && flags == END_STREAM && next == id && size <= MAX_FRAME && size <= available
 }
 
-pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) -> Option<usize>
+fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) -> Option<usize>
     ensures consumed { (n : ℕ) → result ≡ Some n → n ≤ length input.now }
 {
     let mut pos = 0usize;
@@ -80,6 +80,15 @@ pub(super) fn parse(session: &mut Session, input: &[u8], counts: &mut Counts) ->
         pos = end;
     }
     Some(pos)
+}
+
+// Use parse's consumed bound before returning to the Rust dialect.
+#[inline]
+pub(super) fn remainder<'a>(session: &mut Session, input: &'a [u8], counts: &mut Counts) -> Option<&'a [u8]>
+    ensures bounded { (rest : _) → result ≡ Some rest → length rest.now ≤ length input.now }
+{
+    let used = parse(session, input, counts)?;
+    Some(&input[used..])
 }
 
 ghost { from native.List use get_elem? };

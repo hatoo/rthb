@@ -80,7 +80,7 @@ class Handler(socketserver.StreamRequestHandler):
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
             return
         if path.startswith(b"/simd-tail/"):
-            # The final field, blank line and body occupy 16–31 bytes.
+            # Vary the final field, blank line and body across scalar and SIMD tails.
             # The colon terminates the name at the last possible byte.
             size = int(path.rsplit(b"/", 1)[1])
             field = b"X" * (size - 6) + b":"
@@ -426,7 +426,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     check("/split-fields", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     check("/bare-end", 1, 1, 1, "2xx=0 other=0 io_errors=1")
     check("/lines", 2, 1, 0, "requests=2 2xx=2 other=0 io_errors=0")
-    for size in range(16, 32):
+    for size in range(7, 66):
         check(f"/simd-tail/{size}", 1, 1, 0, "2xx=1 other=0 io_errors=0")
     for path in ("/empty-name", "/missing-colon"):
         check(path, 1, 1, 1, "requests=1 2xx=0 other=0 io_errors=1")

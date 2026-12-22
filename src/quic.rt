@@ -4,6 +4,7 @@
 mod wire;
 mod ack;
 mod packing;
+mod streams;
 mod varint;
 mod packet;
 mod http3;
@@ -359,14 +360,7 @@ impl Connection {
     fn stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool, r: &mut Reader<'_>, counts: &mut Counts) -> Option<()> {
         if id % 4 == 3 {
             if id / 4 >= 8 || offset + data.len() as u64 > 65536 { return None; }
-            let i = match self.uni.iter().position(|s| s.id == id) {
-                Some(i) => i,
-                None => {
-                    self.uni.push(Uni { id, input: Input::new(), kind: None, settings: false });
-                    self.uni.len() - 1
-                }
-            };
-            let s = &mut self.uni[i];
+            let s = streams::uni(&mut self.uni, id);
             s.input.add(offset, data, fin)?;
             s.read(&mut self.draining)?;
             if let Some(kind) = s.kind {
@@ -390,20 +384,20 @@ impl Connection {
             } else {
                 varint::finish_wide(r.bytes, &mut r.pos, id, data.len())
             });
-        let status = if fresh && offset == 0 && fin {
+        let (status, active) = if fresh && offset == 0 && fin {
             if data.len() as u64 > WINDOW { return None; }
             let code = http3::complete(data)?;
             self.consumed += data.len() as u64;
-            Some(code)
+            (Some(code), None)
         } else {
             if i == self.streams.len() { self.promote(id + 4); }
-            if i >= self.responses.len() { self.responses.resize_with(i + 1, || None); }
-            let stream = self.responses[i].get_or_insert_with(|| Response::new(WINDOW));
+            let slot = streams::response_slot(&mut self.responses, i)?;
+            let stream = slot.get_or_insert_with(|| Response::new(WINDOW));
             if offset + data.len() as u64 > stream.credit { return None; }
             let before = stream.input.offset;
             let status = stream.read(offset, data, fin)?;
             self.consumed += stream.input.offset - before;
-            status
+            (status, Some(stream))
         };
         if self.consumed > self.credit { return None; }
         if self.credit - self.consumed < CONNECTION_WINDOW / 2 {
@@ -416,7 +410,8 @@ impl Connection {
             if i == self.streams.len() { self.first += 4; }
             else { self.remove_stream(i); }
         } else {
-            let stream = self.responses[i].as_mut()?;
+            // Reuse the borrowed slot without indexing the response array again.
+            let stream = active?;
             if stream.credit - stream.input.offset >= WINDOW / 2 { return Some(()); }
             stream.credit = stream.input.offset + WINDOW;
             put(&mut self.out, 17);

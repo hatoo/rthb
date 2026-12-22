@@ -49,6 +49,18 @@ pub(super) fn indexed(a: u8, b: u8, c: u8, d: u8, root: bool, tls: bool) -> [u8;
     [0, 0, 4, HEADERS, END_STREAM | END_HEADERS, a, b, c, d, 0x82, if tls { 0x87 } else { 0x86 }, authority, path]
 }
 
+// Grow once, then lend exactly the reserved frames to the refill loop.
+#[inline]
+pub(super) fn templates(pool: &mut Vec<[u8; 13]>, count: usize, root: bool, tls: bool) -> &mut [[u8; 13]]
+    ensures size { length result.old ≡ count }
+    ensures retained { length pool.old ≤ length pool.new }
+{
+    if pool.len() < count {
+        pool.resize(count, indexed(0, 0, 0, 0, root, tls));
+    }
+    &mut pool[..count]
+}
+
 // The HPACK block and frame metadata are constant within a refill.
 #[inline]
 #[total]
