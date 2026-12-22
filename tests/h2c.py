@@ -254,6 +254,48 @@ with client(7, (6, 1, 0), "-p", "7") as server:
                      frame(1, 4, 13, b"\x88\x8f") + frame(0, 1, 13, b"mn") +
                      frame(1, 4, 11, b"\x88\x8f") + frame(0, 1, 11, b"op"))
 
+# Wait for the next request batch before sending more responses, so
+# predictions must survive a read boundary. Change the split while keeping
+# the total length, then change only the second status in a matching pair.
+with client(64, (63, 1, 0), "-p", "16") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for start, extra in [(1, 0), (33, 0), (65, 1), (97, 1)]:
+            ids = range(start, start + 32, 2)
+            for sid in ids:
+                if sid != 1:
+                    assert read_frame(reader)[:3] == (1, 5, sid)
+            conn.sendall(b"".join(
+                frame(1, 4, sid, (b"\x8d" if sid == 99 else b"\x88") + b"\x8f" * extra)
+                + frame(0, 1, sid, bytes([sid]) * (9 - extra)) for sid in ids))
+
+# The first response trains the prediction. The second DATA frame
+# in the next two-response group lacks END_STREAM and is later reset.
+with client(16, (15, 0, 1), "-p", "16") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in range(3, 32, 2):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(b"".join(frame(1, 4, sid, b"\x88") +
+                              frame(0, 0 if sid == 5 else 1, sid, b"1234567")
+                              for sid in range(1, 32, 2)) + frame(3, 0, 5, struct.pack("!I", 8)))
+
+# At the 255 -> 257 carry, the low byte alone would alias stream 1.
+# Replaying stream 1 must leave stream 257 incomplete.
+with client(129, (128, 0, 1), "-p", "129") as server:
+    conn, reader = accept(server)
+    with conn, reader:
+        conn.sendall(frame(4, 0, 0, struct.pack("!HI", 3, 129)) + frame(4, 1, 0))
+        assert read_frame(reader) == (4, 1, 0, b"")
+        for sid in range(3, 258, 2):
+            assert read_frame(reader)[:3] == (1, 5, sid)
+        conn.sendall(b"".join(frame(1, 4, sid, b"\x88") + frame(0, 1, sid, b"12345678")
+                              for sid in [*range(1, 256, 2), 1]))
+
 # The first pair is valid. The second DATA frame repeats the old ID,
 # so the second stream is still outstanding when the connection fails.
 with client(2, (1, 0, 1), "-p", "2") as server:

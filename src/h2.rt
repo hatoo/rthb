@@ -66,6 +66,10 @@ struct Session {
     hints: Vec<usize>,
     next: u32,
     peer_limit: u32,
+    // Predict the next ordered HEADERS/DATA pair across reads. A zero
+    // HEADERS length means that no compact response has matched yet.
+    last_headers: u8,
+    last_data: u8,
     settings: bool,
     indexed: bool,
     root: bool,
@@ -102,7 +106,7 @@ impl Session {
             tls,
             root: request.last() == Some(&0x84),
             indexed: encode::fits(request.len()), reset_table: false,
-            settings: false, draining: false, consumed: 0,
+            last_headers: 0, last_data: 0, settings: false, draining: false, consumed: 0,
             continuation: 0, end_stream: false, headers: Vec::new(),
             partial: Vec::new(), templates: Vec::new(), out, sent: 0,
         };
@@ -380,22 +384,25 @@ impl Session {
             let mut credit = 0usize;
             let remaining = (WINDOW / 2 - self.consumed) as usize;
             while id < self.next && credit < remaining {
+                // Only batch when the entire unread slice fits before the
+                // next window update. Validate the prediction on every pair.
+                if self.last_headers != 0 && bytes.len() <= remaining - credit {
+                    let (rest, end) = Self::repeated_run(bytes, id, self.next, self.last_headers, self.last_data);
+                    credit += frames::pending(id, end) * self.last_data as usize;
+                    bytes = rest;
+                    id = end;
+                    if bytes.is_empty() || id == self.next { break; }
+                }
+                // A stale prediction consumes nothing at the mismatch.
                 let mut data = 0;
                 let used = frames::compact(bytes, id, &mut data);
                 if used == 0 { break; }
+                self.last_headers = (used - 18 - data) as u8;
+                self.last_data = data as u8;
                 bytes = &bytes[used..];
                 credit += data;
                 id += 2;
-                // If even the entire unread slice fits below the update
-                // threshold, count identical DATA sizes once for the run.
-                // Near the threshold compact keeps checking each pair.
-                if bytes.len() > remaining.saturating_sub(credit) { continue; }
-                let start = id;
-                let h = (used - 18 - data) as u8;
-                let (rest, end) = Self::repeated_run(bytes, id, self.next, h, data as u8);
-                bytes = rest;
-                id = end;
-                credit += frames::pending(start, id) * data;
+                if bytes.is_empty() { break; }
             }
             counts.success += frames::pending(self.first, id) as u64;
             self.first = id;

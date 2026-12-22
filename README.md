@@ -140,7 +140,8 @@ The proofs cover bounds and integer arithmetic when extracting frames from the r
 
 At the start of a run of complete frames, rthb can count consecutive responses in stream ID order and update connection credit once for the batch.
 The proof for `compact` checks that both frames carry the expected stream ID, that HEADERS starts with the indexed status 200 and that both payloads fit in the input and are at most 255 bytes each.
-After the first pair, `repeated` uses the previous two payload lengths to locate the next frame boundaries. It converts the expected stream ID to wire order once per pair and checks both frames against it. It also checks both lengths, frame types, flags and the indexed 200 status. A change in length sends the same bytes back through `compact`.
+Each connection keeps the last two payload lengths from `compact` as a prediction for later reads. The parser still checks both lengths, frame types, flags, stream IDs and the indexed 200 status for each response.
+At the start of a later read, [`repeated_run`](src/h2.rt) can use those lengths immediately. If `repeated` fails, the parser retries the same bytes with `compact` and updates the prediction on a match. Otherwise it leaves the bytes for the general parser.
 If the entire unread buffer fits within the remaining connection credit before the next window update, the parser totals a run of equal DATA lengths by multiplying the length by the number of matching pairs. Near the threshold it checks credit after each pair.
 The batch ends at the first mismatch or the DATA frame that triggers a connection window update. The parser resumes at the first unconsumed byte.
 
